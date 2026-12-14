@@ -21,6 +21,7 @@ import wb_atrest
 import wb_catalog
 import wb_identity
 import wb_settings
+import wb_socks5
 import wb_tiers
 import wb_upstream_pool
 import wb_webagent
@@ -290,9 +291,9 @@ def opener_for_proxy(proxy):
     with _OPENER_LOCK:
         opener = _OPENER_CACHE.get(proxy)
         if opener is None:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-            )
+            ctx = (wb_upstream_pool.shared_ssl_context()
+                   if wb_socks5.is_socks5_proxy(proxy) else None)
+            opener = wb_socks5.build_opener(proxy, context=ctx)
             _OPENER_CACHE[proxy] = opener
         return opener
 
@@ -826,7 +827,9 @@ def next_local_4am(now=None):
                          4, 0, 0, 0, 0, -1))
     if stamp <= now:
         stamp += 86400
-    return stamp
+    # 14018 的余额保护必须至少覆盖一分钟：否则 03:59:xx 命中时只停几秒，
+    # 账号立刻又被派发出去继续撞同一个积分耗尽错误。正常时段仍等到 04:00。
+    return max(stamp, now + 61.0)
 
 
 # Account-level failure governance. A repeatedly soft-limited credential
@@ -958,7 +961,7 @@ def _daily_chat_model_fallback_allowed(status, detail):
     code = _nested_error_code(payload)
     if code == 11140 or status == 401:
         return False
-    if code in (14018, 6004, 6005):
+    if code in (14018, 6004, 6005, 11102):
         return True
     if status in (402, 408, 429) or (isinstance(status, int) and status >= 500):
         return True
@@ -966,6 +969,7 @@ def _daily_chat_model_fallback_allowed(status, detail):
         "insufficient credit", "credits exhausted", "credit exhausted",
         "quota", "rate limit", "frequency limit", "model not found",
         "no such model", "invalid model", "unsupported model",
+        "service info not found",
         "额度", "积分", "限流", "模型不存在", "不支持该模型"))
 
 
@@ -1195,6 +1199,14 @@ class Account(object):
         # Runtime-only flag: confirmed upstream HTTP 401 on this access token so
         # keepalive will not misjudge an unexpired-looking JWT `exp` as still valid.
         self.auth_failed_401 = False
+        # Persisted diagnostic details from the latest 401/revoked token refresh
+        # failure so re-login guidance survives restarts; cleared on refresh/recovery.
+        self.last_auth_error = str(data.get("lastAuthError") or "")[:500]
+        try:
+            self.last_auth_error_at = max(
+                0.0, float(data.get("lastAuthErrorAt") or 0))
+        except (TypeError, ValueError):
+            self.last_auth_error_at = 0.0
         # 上游账号级封禁（403 / code 11140）：不是有期限的冷却，而是持久化的
         # 禁用状态。重启、刷新 token、换身份、一键测试都不能自动放回池子；
         # 只有操作者在面板手动启用才解除。旧版本的 restrictedUntil 在加载时
@@ -1431,6 +1443,8 @@ class Account(object):
             # 持久化：6004 的恢复时间是上游给的事实，重启后仍然成立（见 __init__）。
             "modelCaps": {mid: dict(entry) for mid, entry in self.model_caps.items()},
             "refreshRevoked": bool(self.refresh_revoked),
+            "lastAuthError": self.last_auth_error,
+            "lastAuthErrorAt": self.last_auth_error_at,
         }
 
     def _throttle_snapshot(self, now):
@@ -1522,6 +1536,10 @@ class Account(object):
             "refreshRevoked": bool(self.refresh_revoked),
             "nonRenewable": is_non_renewable,
             "authFailed401": bool(self.auth_failed_401),
+            "lastAuthError": self.last_auth_error or None,
+            "lastAuthErrorAt": (
+                int(self.last_auth_error_at) if self.last_auth_error_at else None
+            ),
             "hasDeviceToken": bool(self.device_token),
             "lastError": last_error,
             "lastErrorDetail": last_error_detail or None,
@@ -2563,25 +2581,35 @@ class Account(object):
             payload = http_json(url, data=b"{}", method="POST", headers=headers, timeout=30,
                                 proxy=self.proxy)
         except Exception as exc:
-            err_msg = str(exc)
+            err_msg = _format_http_error(exc, limit=300)
             if is_refresh_revoked_error(err_msg):
                 self.refresh_revoked = True
                 self.token_expired = True
                 self.auth_failed_401 = True
+                self.last_auth_error = err_msg[:500]
+                self.last_auth_error_at = time.time()
                 self._set_last_error(
-                    "refresh token 已被吊销 (invalid_grant)，常见原因：多端/官方客户端并发刷新；请重新扫码登录"
+                    "refresh token 已被吊销 (invalid_grant)，常见原因：多端/官方客户端并发刷新；请重新扫码登录",
+                    detail=err_msg,
                 )
                 if self.path and os.path.exists(os.path.dirname(self.path)):
                     try:
                         self.save(os.path.dirname(self.path))
                     except Exception:
                         pass
-            elif "401" in err_msg or "Authorization" in err_msg or "Unauthorized" in err_msg:
+            elif _auth_failure_text(err_msg):
                 self.token_expired = True
                 self.auth_failed_401 = True
-                self._set_last_error("登录已过期 (HTTP 401)，请重新登录")
+                self.last_auth_error = err_msg[:500]
+                self.last_auth_error_at = time.time()
+                self._set_last_error("登录已过期 (HTTP 401)，请重新登录", detail=err_msg)
+                if self.path and os.path.exists(os.path.dirname(self.path)):
+                    try:
+                        self.save(os.path.dirname(self.path))
+                    except Exception:
+                        pass
             else:
-                self._set_last_error("refresh failed: %s" % exc)
+                self._set_last_error("refresh failed: %s" % err_msg, detail=err_msg)
             return False
         data = (payload.get("data") or {})
         data = data.get("data") or data
@@ -2596,6 +2624,8 @@ class Account(object):
         self.refresh_revoked = False
         self.auth_failed_401 = False
         self.token_expired = False
+        self.last_auth_error = ""
+        self.last_auth_error_at = 0.0
         with self._throttle_lock:
             self.last_error = ""
             self.cooldown_until = 0
@@ -3177,7 +3207,8 @@ class Account(object):
             except Exception:
                 detail = str(exc)
             return None, {"message": "HTTP %d: %s" % (exc.code, detail[:120]),
-                          "retryable": exc.code >= 500 or exc.code in (408, 429),
+                          "retryable": (exc.code >= 500 or exc.code in (408, 429)
+                                        or _daily_chat_model_fallback_allowed(exc.code, detail)),
                           "limit": _active_conversation_limit(exc.code, detail)}
         except Exception as exc:
             return None, {"message": str(exc), "retryable": True, "limit": False}
@@ -3189,11 +3220,11 @@ class Account(object):
             code = payload.get("code")
             msg = str(payload.get("msg") or "")
             text = ("%s %s" % (code, msg)).lower()
-            retryable = code in (14018, 6004, 6005) or any(
+            retryable = code in (14018, 6004, 6005, 11102) or any(
                 token in text for token in (
                     "credit", "quota", "limit", "model not found",
-                    "no such model", "invalid model", "额度", "积分",
-                    "限流", "不存在"))
+                    "no such model", "invalid model", "service info not found",
+                    "额度", "积分", "限流", "不存在"))
             return None, {"message": "code=%s msg=%s" % (payload.get("code"),
                                                          payload.get("msg")),
                           "retryable": retryable, "limit": False}
@@ -4085,11 +4116,11 @@ class Account(object):
                     pass
         return self._fetch_credits_fallback()
 
-    def _set_last_error(self, message):
+    def _set_last_error(self, message, detail=None):
         """Record refresh errors alongside the state shown in the panel."""
         with self._throttle_lock:
             self.last_error = str(message)[:200]
-            self.last_error_detail = ""
+            self.last_error_detail = str(detail)[:2000] if detail else ""
 
     def note_error(self, message, cooldown=60, single_account=False, model=None, until=None,
                    detail=None):
@@ -4282,6 +4313,8 @@ class Account(object):
             self.cooldown_until = 0.0
             self.token_expired = False
             self.auth_failed_401 = False
+            self.last_auth_error = ""
+            self.last_auth_error_at = 0.0
 
     def throttle_wait(self, model=None):
         """Seconds until this account can serve `model` again (0 = right now)."""
@@ -4429,6 +4462,24 @@ def http_error_message(exc, detail, limit=None):
     if not challenge:
         return "HTTP %s: %s" % (code, body)
     return "HTTP %s (%s%s): %s" % (code, AUTH_CHALLENGE_MARK, challenge, body)
+
+
+def _format_http_error(exc, limit=300):
+    """Extract WWW-Authenticate header and response body from an HTTPError."""
+    if isinstance(exc, urllib.error.HTTPError):
+        body = ""
+        try:
+            raw = exc.read()
+            if isinstance(raw, bytes):
+                body = raw.decode("utf-8", errors="replace").strip()
+            elif raw:
+                body = str(raw).strip()
+        except Exception:
+            body = ""
+        if not body:
+            body = str(getattr(exc, "reason", "") or "").strip()
+        return http_error_message(exc, body, limit=limit)
+    return str(exc)
 
 
 def _auth_failure_text(text):
@@ -6313,7 +6364,7 @@ EXPORT_VERSION = 1
 # disabled flag from another machine would silently cripple the target pool.
 VOLATILE_FIELDS = ("cooldownUntil", "lastError", "credits", "lastCheckin",
                    "lastDailyChat", "lastActivityReport", "modelCaps", "tier",
-                   "refreshRevoked")
+                   "refreshRevoked", "lastAuthError", "lastAuthErrorAt")
 
 # The subset of VOLATILE_FIELDS that must not round-trip through the local
 # credential file at all: they are not trusted on load and not written by save(),

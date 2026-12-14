@@ -1,3 +1,105 @@
+## v2.6.1
+
+- **纯 Python 标准库 SOCKS5 代理隧道支持**（[#99](https://github.com/niyouqianma/workbuddy2api-hub/issues/99)）：
+  - 新增 [`wb_socks5.py`](../wb_socks5.py)，零第三方依赖完整实现 RFC 1928/1929 SOCKS5 与 `socks5h://` 远端 DNS 解析，支持无认证与用户名/密码认证及 IPv4/IPv6；已接入全出口账号代理测试与请求链路并纳入便携包清单。
+- **Token 刷新 401 诊断保留与批量刷新节流**（[#92](https://github.com/niyouqianma/workbuddy2api-hub/issues/92) / [#89](https://github.com/niyouqianma/workbuddy2api-hub/issues/89)）：
+  - [`wb_accounts.py`](../wb_accounts.py) 在 `Account._refresh_locked()` 遇到 `HTTPError` 时完整提取上游响应体与 `WWW-Authenticate` 响应头写入 `lastAuthError` / `lastErrorDetail`，准确识别 JSON 体内的 `invalid_grant` 吊销状态并过滤无挑战头的裸 HTML 401 误杀。
+  - [`wb_proxy.py`](../wb_proxy.py) 为手动批量 `/accounts/refresh` 补齐账号乱序与随机间隔延时（按原序返回结果，单账号刷新仍即时响应）。
+  - [`wb_scheduler.py`](../wb_scheduler.py) 定时巡检改为仅在相邻真实上游动作间延时，跳过无操作账号的空等。
+- **正文响应超时与无正文两段重试**（PR #103）：
+  - 新增 `upstream.body_timeout_seconds` 配置与无正文自动两段重试，看板展示 `auto_retry` 徽章，修复详情弹窗模型展示并适配 SQLite 主账本。
+- **媒体任务保留积分硬下限**（PR #106）：
+  - `media_budget_ok()` 按 `余额 - 本次预估 >= 保留积分` 判定，防止单次高消耗媒体任务打穿保留线。
+- **互备模型命中显示对外名**（PR #104）：
+  - 最近请求列表与详情弹窗展示 `unified_name` 徽章。
+- **账号列表排序跨自动刷新持久化**（PR #101）：
+  - 后台轮询自动刷新保留用户选择的表头排序，并保持分页模式防护。
+- **全量测试**：**383 个套件：289 个 Python + 94 个 JS，383 passed, 0 failed, 0 skipped**。
+
+## v2.6.0
+
+### 用量统计与性能
+
+- 修复「所有出口」下积分换算返回 HTTP 400 的问题。相同模型跨出口按日合计 Token、积分和样本数后计算比率。
+
+- 用量页按时间范围和出口分别缓存，切换时先更新指标，图表和明细分帧绘制。后台计算中会快速检查结果，完成后恢复正常轮询。重复切换优先显示近期结果，同时向服务端核对版本。
+- SQLite 主存储新增可重建的 `usage/usage-aggregate-cache-board.sqlite3`。网关在后台按小时、天、模型、账号和 API Key 汇总，查询时补齐最新记录。自定义区间通过时间索引查询首尾不足一小时的记录，热力图独立复用。首次升级和恢复后需一次性建立汇总，后续重启复用。数据库不可用时沿用原统计路径。
+- 全量备份不携带派生缓存。账号、配置和用量目录无需改名。
+
+### SQLite 存储与备份
+
+- 新安装默认使用 `usage/ledger.sqlite3`。请求、Token、积分、归档汇总、活动记录、限流事件、定价历史、模型窗口、额度扫描、模型探测及媒体任务状态直接入库，停止追加 JSONL。运行日志启用落库时使用独立的 `logs.sqlite3`。账号和配置保留 JSON。请持久化整个用量目录和账号目录。
+- 升级前先导出全量备份，停掉共用目录的其他写入进程，预留数据库及临时空间。已开启 SQLite 索引的实例在重启时转换，未选择的旧实例登录后可决定是否转换。也可以在「设置 → 系统与维护 → 用量存储」启用并重启。启动日志显示进度。原始文件转存到 `usage/.wb-data-backup/before-sqlite`，其中包含敏感历史，请妥善保管。已有主库时以主库为准。回退旧程序需要恢复升级前备份，之后新增的记录不会自动回写到旧备份。
+- 全量备份 v2 通过 SQLite 在线快照导出主库，恢复时直接校验数据库。旧版 v1 上传后可选择「恢复并转换」「仅按旧格式恢复」或「暂不恢复」。安排后重启生效，先在临时目录导入并校验，失败保留原数据。旧程序无法直接读取 v2。
+
+### 控制台
+
+- 新版侧栏支持折叠。按 Ctrl+K 或 ⌘K 可搜索页面、当前版本的 WorkBuddy 账号、已加载的模型和设置标题。用方向键选择，按回车打开。
+- 桌面账号列表可在「显示列」中选择常用列、全部列或单独开关七个字段。折叠状态与列偏好保存在当前浏览器，手机卡片不受影响。
+
+- 总览显示网关全部出口的实时负载。RPM、TPM 按本进程启动后成功落盘的已完成请求统计，覆盖当前秒与之前 59 秒。聊天并发显示当前占用的聊天名额与上限，不包括排队和媒体任务。隐私截图只显示打开时的三项汇总，不会修改原始日志、导出或其他页面。
+- 点击请求时间查看耗时与 Token 明细。日志页按级别和模块汇总当前缓冲区中的错误与警告，点击分组替换筛选条件。
+
+- 新版总览增加今天、本周、本月的用量趋势，按网关时间展示已完成请求、Token 和未完成请求。国际版和国内版另显示账号概况，已停用账号单独计数。
+- 在 WorkBuddy 账号列表点击昵称查看详情和最近五条请求，按 Esc 或点击关闭返回。详情展示打开时的快照。
+
+- 请求列表新增「简洁视图」，手机默认开启，桌面与手机分别记住选择。首字中位数与总耗时 P95 仅统计当前页筛选后的有效样本。
+- 总览显示可用积分占已知总积分的比例。账号工具栏自动换行，批量操作可展开，手机筛选改为双列。页脚日志路径默认折叠。
+
+- 开启日志落库后，修复启动时写入的日志可能在增量刷新中漏显的问题。减少搜索结果不足一页时的重复扫描，加快超限日志清理。
+
+## v2.5.4
+
+- **修复小浣熊管理接口透传上游 `401` 导致误退出 Web 控制台登录**：
+  - [`wb_proxy.py`](../wb_proxy.py) 将 `_raccoon_admin_error()` 对上游小浣熊凭证失效（`wb_raccoon.RaccoonAuthError`）的响应状态码从 `401` 调整为 `502`（与 `_codearts_admin_error()` 及转发链路一致），避免前端 `postJSON()` 将上游账号失效误判为面板会话过期而触发 `panelSessionLost()` 踢出登录；并在 [`tests/_test_raccoon_native.py`](../tests/_test_raccoon_native.py) 补充回归用例 `test_12_admin_auth_error_returns_502_not_401`。
+- **全量测试**：**375 个套件：284 个 Python + 91 个 JS，375 passed, 0 failed, 0 skipped**。
+
+## v2.5.3
+
+- **小浣熊账号页全量管理能力对齐国内版/国际版**：
+  - [`wb_raccoon.py`](../wb_raccoon.py) 新增持久化字段 `group`、`weight`（`1..100`）、`reserve_credits`、`disabled_models`，并将保留积分停派（`reserve_hit()`）、模型级禁用（`disabled_models`）与加权分发（`weight`，完整保留会话粘性 Sticky Affinity）接入 `RaccoonPool` 选号主路径。
+  - [`wb_proxy.py`](../wb_proxy.py) 新增 `/raccoon/accounts/set-all`（支持按选中 `uids` 或按 `group` 批量启用/停用）、`/raccoon/accounts/export` 以及 `/raccoon/accounts/{group,weight,reserve-credits,disabled-models,delete-batch,test-all,auto-assign-slots}` 等管理接口，并在签到/积分刷新/保活接口支持按 `uids` 批量操作。
+  - [`dashboard.html`](../dashboard.html) 小浣熊账号页补齐积分堆叠/临期徽章/明细查询、双行操作栏、全选/勾选批量启停与删除、可折叠标题栏、搜索/状态/分组/错误筛选栏、分页与表头排序、用量列（接入 `/usage/by-account`）、权重/保留积分/禁模/分组与自动分配代理槽位、停用账号概览表及英/繁双语翻译（[`tests/_test_raccoon_native.py`](../tests/_test_raccoon_native.py)、[`tests/_test_raccoon_ui.js`](../tests/_test_raccoon_ui.js)）。
+- **总览请求列表上限与明细保留归档策略（防大数据量卡顿）**：
+  - **请求列表上限**：[`wb_settings.py`](../wb_settings.py)、[`wb_proxy.py`](../wb_proxy.py)、[`dashboard.html`](../dashboard.html) 新增 `usage.recent_max_rows`（默认 `1000`，`0` 为不限，上限 `100000`），限制 `/usage/recent` 分页查询范围并在请求页提供切换选择器与上限提示；非请求子页自动跳过冗余 `/usage/recent` 轮询，并对筛选下拉项数设置上限与签名缓存，大幅降低渲染与 DOM 压力。
+  - **明细自动归档修剪（保留汇总账本）**：[`wb_usage_io.py`](../wb_usage_io.py)、[`wb_proxy.py`](../wb_proxy.py) 新增 `usage.retention_days` 与 `usage.retention_max_rows`（默认均为 `0` 不裁剪），通过原子两阶段 O(1) 内存 `prune_usage_log()` 在修剪过期/超量原始明细前将其按小时聚合写入 `usage.jsonl.pruned.gz`，所有总览统计、趋势图、按账号用量与每日报表均无缝合算历史汇总；新增 `GET /usage/retention`、`POST /usage/prune`、每 6 小时自动归档任务与设置页「用量明细保留策略」卡片（[`tests/_test_usage_retention.py`](../tests/_test_usage_retention.py)）。
+- **全量测试**：**375 个套件：284 个 Python + 91 个 JS，375 passed, 0 failed, 0 skipped**。
+
+## v2.5.2
+
+- **小浣熊动态分布调度与 429 阶梯退避（保留会话粘性）**：
+  - [`wb_raccoon.py`](../wb_raccoon.py) 将小浣熊单账号默认并发从 `5` 下调为 `2`，新增 `soft_cooldown_max_seconds`（默认 `600s`）并在设置页开放配置。
+  - 在完整保留会话粘性（Sticky Affinity）的前提下，将池内选号改为按「并发负载比 + 零积分沉底 + 近 10 分钟 429 次数防乒乓 + 按剩余积分动态加权的 1 分钟请求密度（RPM）」综合排序；首次 429 优先仅冷却当前模型，连续触发后升级为整号指数退避冷却（±15% 随机抖动），并在 429 换号前加入短随机退避（`_rate_retry_backoff`）。
+  - 顺带修复降并发后暴露的两个并发槽位问题：`_post_image()` 成功返回时补齐 `pool.release(acct)`，以及为 `RaccoonStream.close()` 增加幂等保护防止非流式场景二次扣减并发；[`dashboard.html`](../dashboard.html) 账号表同步展示 `模型冷却(N)` 徽章与 `1m: X次` 密度提示（[`tests/_test_raccoon_native.py`](../tests/_test_raccoon_native.py)、[`tests/_test_raccoon_ui.js`](../tests/_test_raccoon_ui.js)）。
+- **小浣熊与新版账号页体验修复**：
+  - [`dashboard.html`](../dashboard.html) 新版 UI 账号页顶部新增快捷切渠控件（`#nextAccountsRealmSwitch`），与网关页保持双向同步（[`tests/_test_accounts_realm_switch.js`](../tests/_test_accounts_realm_switch.js)）。
+  - 拆分小浣熊「`+ 添加账号 (OAuth)`」与独立「`导入账号`」按钮，支持多选 `.json` 文件、嵌套结构与批量数组导入，不再误触发 OAuth 浏览器授权窗口。
+  - 修正 [`wb_raccoon.py`](../wb_raccoon.py) 对上游 `/model_catalog` 的短名（`description`）与简介（`display_description`）字段映射以及 `default_model` 标记，并完善 `/v1/responses` 扁平 `tools` 与 `tool_choice` 归一化，修复传入上游报 HTTP 400 的问题（[`tests/_test_raccoon_routing.py`](../tests/_test_raccoon_routing.py)）。
+- **签到瞬时重试与无状态 500 延迟刷新（[PR #94](https://github.com/niyouqianma/workbuddy2api-hub/pull/94)，感谢 [@Charlesmingquan](https://github.com/Charlesmingquan)）**：
+  - [`wb_scheduler.py`](../wb_scheduler.py) 对国内版定时签到遇到瞬时错误（`请求处理中` / `稍后重试` / `Temporary failure` / `HTTP 429` / `timeout` / `超时`）增加 `5~10s` 单次退避重试，同时继续保留面板可配的账号间错峰延时（[`tests/_test_scheduler_checkin_retry.py`](../tests/_test_scheduler_checkin_retry.py)）。
+  - [`wb_proxy.py`](../wb_proxy.py) 对无业务码 HTTP 500（`exc.code == 500 and code is None`）不计账号失败与冷却、换号继续并去重调度 60s 后后台 OAuth 刷新（跳过 API Key / 缺 RT / 已吊销账号，[`tests/_test_upstream_500_no_charge.py`](../tests/_test_upstream_500_no_charge.py)、[`tests/_test_egress_backoff.py`](../tests/_test_egress_backoff.py)）。
+- **移除已下线 `hy3` 与每日活跃回退增强（[#97](https://github.com/niyouqianma/workbuddy2api-hub/issues/97)）**：
+  - 从 [`wb_catalog.py`](../wb_catalog.py) 静态目录与 [`wb_proxy.py`](../wb_proxy.py) UI 排序移除已下线 `hy3`，收紧 `free_model_candidates()` 在高层目录产出候选后停止向下回落；在 [`wb_accounts.py`](../wb_accounts.py) 桌面腿与网页腿建会话（`_web_conversation_create`）统一支持 `code 11102` / `"service info not found"` 自动切下一个可用模型（[`tests/_test_hy3_retired.py`](../tests/_test_hy3_retired.py)）。
+- **修复 Windows 版本回退误报备份不完整（[#96](https://github.com/niyouqianma/workbuddy2api-hub/issues/96)）**：
+  - [`wb_update_portable.py`](../wb_update_portable.py) `backup_complete()` 放行合法 0 字节 `__init__.py` 包标记文件（如 `wb_webgateway/protocols/__init__.py`），恢复现有与后续 Windows 备份的回退按钮可用状态（[`tests/_test_update_rollback.py`](../tests/_test_update_rollback.py)）。
+- **全量测试**：**374 个套件：283 个 Python + 91 个 JS，374 passed, 0 failed, 0 skipped**。
+
+## v2.5.1
+
+- **批量/定时签到随机延时、账号乱序、整点错峰与 401 刷新诊断持久化（[#92](https://github.com/niyouqianma/workbuddy2api-hub/issues/92)）**：
+  - [`wb_settings.py`](../wb_settings.py)、[`wb_scheduler.py`](../wb_scheduler.py)、[`wb_proxy.py`](../wb_proxy.py)、[`wb_codearts.py`](../wb_codearts.py)、[`wb_raccoon.py`](../wb_raccoon.py) 新增账号间签到随机延时（`checkin_delay_min` / `checkin_delay_max`，默认 `3.0~8.0` 秒）与每日整点随机错峰窗口（`checkin_jitter_minutes`，默认 `0`），并在看板「任务」页提供保存入口。
+  - 批量手动签到（`/accounts/checkin`）、定时调度周期以及 CodeArts / 小浣熊签到与 `keepalive()` 对待处理账号先随机打散再采样延时；单账号手动签到保持即时执行不等待。
+  - [`wb_accounts.py`](../wb_accounts.py) `_refresh_locked()` 在遭遇 HTTP 401 或 refresh token 吊销时写入持久化诊断字段 `lastAuthError` / `lastAuthErrorAt` 及 `lastErrorDetail`（刷新恢复后自动清除），同时严守 `RUNTIME_ONLY_FIELDS` 不复活过期瞬时标签（[`tests/_test_checkin_stagger.py`](../tests/_test_checkin_stagger.py)、[`tests/_test_schedule_hours.py`](../tests/_test_schedule_hours.py)）。
+- **按模型配置思考强度与强制覆盖（[PR #93](https://github.com/niyouqianma/workbuddy2api-hub/pull/93)，感谢 [@Miloscovo](https://github.com/Miloscovo)）**：
+  - [`wb_settings.py`](../wb_settings.py) 新增 `model_reasoning_efforts` 设置项、`apply_model_reasoning_effort()` 与 `/settings/save` 校验合并，支持为每个模型设置默认思考档位或「强制覆盖」客户端参数。
+  - 接入 [`wb_proxy.py`](../wb_proxy.py)（`/v1/chat/completions`、`/v1/responses`、`/v1/messages`）、[`wb_codearts.py`](../wb_codearts.py) 与第四出口 [`wb_raccoon.py`](../wb_raccoon.py)，未配置规则时请求体保持逐字节一致。
+  - [`dashboard.html`](../dashboard.html) 模型目录「思考档位」列新增下拉选择器与「强制覆盖」复选框（含英文与正體中文翻译），并扩充 [`tests/_test_reasoning_effort_map.py`](../tests/_test_reasoning_effort_map.py)、[`tests/_test_codearts_routing.py`](../tests/_test_codearts_routing.py) 与 [`tests/_test_models_catalog_source.js`](../tests/_test_models_catalog_source.js)。
+- **传统布局界面精细调整与顶栏「视图」下拉（[PR #91](https://github.com/niyouqianma/workbuddy2api-hub/pull/91)，感谢 [@Charlesmingquan](https://github.com/Charlesmingquan)）**：
+  - 传统布局顶栏新增「视图」下拉（`#headerViewPill`），移除账号页旧横向按钮（`#accountsRealmSwitch`），完整包含国际版 / 国内版 / CodeArts / 小浣熊四个视图并与出口卡片实时同步；将传统布局账号表自适应列宽规则限定在 `html:not([data-ui="next"])` 作用域下，保证新版布局桌面端横向滚动粘性列宽不受影响。
+  - 签到与活跃记录时间区间（`#activityRange`）支持写入 `localStorage` 本地记忆；「刷新积分」按钮改为并发上限 3 的单账号异步请求与先返回先重绘。
+  - 更新 [`tests/_test_accounts_realm_switch.js`](../tests/_test_accounts_realm_switch.js)、[`tests/_test_codearts_switch.js`](../tests/_test_codearts_switch.js)、[`tests/_test_raccoon_ui.js`](../tests/_test_raccoon_ui.js)，新增 [`tests/_test_activity_range_local.js`](../tests/_test_activity_range_local.js) 与 [`tests/_test_fetch_credits_async.js`](../tests/_test_fetch_credits_async.js)。
+- **全量测试**：**371 个套件：280 个 Python + 91 个 JS，371 passed, 0 failed, 0 skipped**（含 Playwright Chromium 布局实测与隔离端口 `8799` 端到端冒烟验证）。
+
 ## v2.5.0
 
 - **商汤小浣熊（Raccoon）原生第四出口（默认关闭，`realm="raccoon"`）**：
@@ -1272,6 +1374,7 @@ Windows 便携包补一个可选的前台窗口启动入口：默认仍是静默
 
 ## 未发布
 
+- **保留积分改成硬下限**（#95 验收 2）：`media_budget_ok()` 原先只比「余额 < 本次预估」，保留线只由 `reserve_blocked()` 按「当前余额」把关，于是余额 150、保留 100 的账号接一条预估 128 分的 kling 视频照样放行，一次就把余额打到 22，正好踩穿「归零后领不到每日额度」那个坑。现在派发前按「余额 − 本次预估 ≥ 保留线」判断：正好落在保留线上仍放行，保留积分为 0 时行为与改动前一致，免费模型不受保留线影响（验收 5），余额未知照旧不拦。两条派发路径都把模型传进 `media_budget_ok()`，免费模型豁免才生效。新增 `tests/_test_media_reserve_floor.py`（10 项）。 / Reserved credits become a hard floor (acceptance 2 of #95): `media_budget_ok()` only compared the balance against the estimated cost, while the reserve line was enforced by `reserve_blocked()` against the current balance alone, so an account with 150 credits and a 100 reserve still accepted a 128-credit kling video and dropped to 22 in one shot — exactly the case that loses the daily claim once an account reaches zero. Dispatch now requires `balance - estimate >= reserve`: landing exactly on the line still passes, a reserve of 0 keeps the previous behaviour, free models are unaffected (acceptance 5), and an unknown balance is still not blocked. Both dispatch paths pass the model into `media_budget_ok()` so the free-model exemption applies. Adds `tests/_test_media_reserve_floor.py` (10 cases).
 - **一键测试不再把 Clash fake-IP 误判为本机断网**：Clash Verge / sing-box 开启 fake-IP 后，所有域名都解析到 `198.18.0.0/15`，而 Python 的 `ipaddress` 把这段 IANA benchmarking 地址算作 `is_private`；连通性探针在 TCP 握手前就拒绝，面板于是弹「本机网络不通：解析到非公网地址 198.18.0.11」，可真实请求链路并不做这个检查（实测到 fake-IP 的 TCP+TLS 可达，证书正确）。现在 `_is_public_addr()` 单独放行 fake-IP 段，环回 / RFC1918 / 链路本地 / 保留段仍照旧拒绝，并新增回归用例钉住「放行后继续走 TCP 握手」。实测 fake-IP 环境下 cn/intl 探针均 ok，一键测试 5/5 账号通过。 / One-click test no longer mistakes Clash fake-IP for a dead local network: with Clash Verge / sing-box fake-IP enabled every hostname resolves into `198.18.0.0/15`, which Python's `ipaddress` classifies as `is_private` (IANA benchmarking range); the connectivity probe refused it before the TCP handshake, so the panel reported "local network down" even though real requests were fine (TCP+TLS to the fake IP is reachable with a valid certificate). `_is_public_addr()` now allowlists the fake-IP range while loopback / RFC1918 / link-local / reserved addresses stay rejected, with a regression test asserting the address proceeds to the TCP handshake. Verified under fake-IP: both cn/intl probes ok and 5/5 accounts passed the one-click test.
 - **面板密码加密异常明确报错**（#658）：解释器缺少 `hashlib.pbkdf2_hmac` 支持时（如 Windows SAC 拦截便携运行时 DLL），不再将计算异常吞成「密码错误」返回 401，而是明确返回 500 与环境排查指引；启动自检与 `/health`、`/panel/status` 暴露 `crypto_ok` 状态并在面板提示。新增 `tests/_test_panel_crypto_unavailable.py`。
 - **智能体一键配置 (Agent Config)**：参照 EasyCLIProxyAPI 的 agents 机制，支持对本机 Claude Code、Codex CLI、OpenCode、DSH、Crush 客户端的一键检测、配置写入与安全备份还原；内置纯标准库文本级 YAML/TOML/JSON 编辑器与两阶段事务回滚保护。
