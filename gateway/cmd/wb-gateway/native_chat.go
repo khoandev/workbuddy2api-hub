@@ -50,6 +50,17 @@ func chatString(v any) string      { s, _ := v.(string); return s }
 func chatMap(v any) map[string]any { m, _ := v.(map[string]any); return m }
 func chatList(v any) []any         { a, _ := v.([]any); return a }
 
+const maxErrorDrain = 4
+
+func isErrorFinishReason(v any) bool {
+	switch strings.ToLower(strings.TrimSpace(chatString(v))) {
+	case "error", "abort", "aborted", "network_error":
+		return true
+	default:
+		return false
+	}
+}
+
 // readChatSSE retains the highest cumulative usage even on read or write
 // failure. Never include the upstream payload in diagnostics.
 func readChatSSE(src io.Reader, consume func(map[string]any) error) (map[string]any, error) {
@@ -58,6 +69,8 @@ func readChatSSE(src io.Reader, consume func(map[string]any) error) (map[string]
 	scanner.Buffer(make([]byte, 4096), maxEvent)
 	var data []byte
 	var usage map[string]any
+	var terminalErr error
+	drained := 0
 	seen := false
 	errorEvent := false
 	for scanner.Scan() {
@@ -81,6 +94,25 @@ func readChatSSE(src io.Reader, consume func(map[string]any) error) (map[string]
 		}
 		payload := bytes.TrimSpace(data)
 		data = data[:0]
+		if terminalErr != nil {
+			if len(payload) == 0 {
+				continue
+			}
+			if bytes.Equal(payload, []byte("[DONE]")) {
+				return usage, terminalErr
+			}
+			var chunk map[string]any
+			if utf8.Valid(payload) && json.Unmarshal(payload, &chunk) == nil && chunk != nil {
+				if u := chatMap(chunk["usage"]); len(u) > 0 && chatNumber(u["total_tokens"]) >= chatNumber(usage["total_tokens"]) {
+					usage = u
+				}
+			}
+			drained++
+			if drained >= maxErrorDrain {
+				return usage, terminalErr
+			}
+			continue
+		}
 		if errorEvent && (len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]"))) {
 			return usage, errors.New("upstream SSE error")
 		}
@@ -109,16 +141,27 @@ func readChatSSE(src io.Reader, consume func(map[string]any) error) (map[string]
 		}
 		for _, v := range chatList(chunk["choices"]) {
 			choice := chatMap(v)
-			if choice == nil || choice["finish_reason"] == "error" {
-				return usage, errors.New("invalid upstream choice or error finish")
+			if choice == nil {
+				return usage, errors.New("invalid upstream choice")
+			}
+			if isErrorFinishReason(choice["finish_reason"]) {
+				reason := strings.ToLower(strings.TrimSpace(chatString(choice["finish_reason"])))
+				terminalErr = errors.New("upstream stream ended with " + reason)
+				break
 			}
 			if len(chatMap(choice["delta"])) > 0 || chatString(choice["finish_reason"]) != "" {
 				seen = true
 			}
 		}
+		if terminalErr != nil {
+			continue
+		}
 		if err := consume(chunk); err != nil {
 			return usage, err
 		}
+	}
+	if terminalErr != nil {
+		return usage, terminalErr
 	}
 	if err := scanner.Err(); err != nil {
 		return usage, err
@@ -132,12 +175,17 @@ func newChatID(prefix string, size int) string {
 	return prefix + hex.EncodeToString(b[:size])
 }
 
-// Match normalize_usage_cache_aliases. A zero alias must not shadow a hit.
-func normalizeChatUsage(u map[string]any) {
+// Match Python _best_cached_tokens. A zero alias must not shadow a hit.
+func chatCachedTokens(u map[string]any) float64 {
 	prompt, input := chatMap(u["prompt_tokens_details"]), chatMap(u["input_tokens_details"])
 	for _, v := range []any{prompt["cached_tokens"], u["prompt_cache_hit_tokens"], u["cache_read_input_tokens"], u["cached_tokens"], input["cached_tokens"], chatMap(u["completion_tokens_details"])["cached_tokens"]} {
 		n := chatNumber(v)
-		if raw, ok := v.(string); ok {
+		switch raw := v.(type) {
+		case int:
+			n = float64(raw)
+		case int64:
+			n = float64(raw)
+		case string:
 			parsed, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
 			if err != nil {
 				continue
@@ -148,6 +196,14 @@ func normalizeChatUsage(u map[string]any) {
 		if !(n > 0) || math.IsInf(n, 1) {
 			continue
 		}
+		return n
+	}
+	return 0
+}
+
+func normalizeChatUsage(u map[string]any) {
+	if n := chatCachedTokens(u); n > 0 {
+		prompt, input := chatMap(u["prompt_tokens_details"]), chatMap(u["input_tokens_details"])
 		if prompt == nil {
 			prompt = map[string]any{}
 			u["prompt_tokens_details"] = prompt
@@ -157,7 +213,6 @@ func normalizeChatUsage(u map[string]any) {
 			input["cached_tokens"] = n
 		}
 		u["prompt_cache_hit_tokens"], u["cache_read_input_tokens"], u["cached_tokens"] = n, n, n
-		return
 	}
 }
 
@@ -187,9 +242,17 @@ func estimateChatUsage(u map[string]any, content, reasoning chatTokenEstimate) m
 		return u
 	}
 	prompt := max(1, comp/2)
-	return map[string]any{"prompt_tokens": float64(prompt), "completion_tokens": float64(comp), "total_tokens": float64(prompt + comp),
+	// Keep reported cache hits and credit when only the total is missing.
+	out := map[string]any{"prompt_tokens": float64(prompt), "completion_tokens": float64(comp),
 		"completion_tokens_details": map[string]any{"reasoning_tokens": float64(reasoning.count())},
 		"prompt_tokens_details":     map[string]any{"cached_tokens": float64(0)}}
+	for k, v := range u {
+		if v != nil {
+			out[k] = v
+		}
+	}
+	out["total_tokens"] = chatNumber(out["prompt_tokens"]) + chatNumber(out["completion_tokens"])
+	return out
 }
 
 func chatFrame(obj map[string]any) ([]byte, error) {

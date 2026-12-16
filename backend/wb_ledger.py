@@ -217,19 +217,49 @@ def runtime_files(accounts):
                     yield file
 
 
-def _legacy_records(path, stamp):
+def _parse_legacy_line(raw):
+    """Parse a legacy JSONL line, stripping leading NULs and skipping corrupt entries."""
+    clean = raw.lstrip(b"\x00")
+    if not clean.strip():
+        return None
+    try:
+        row = json.loads(clean)
+    except ValueError:
+        return None
+    if not isinstance(row, dict):
+        return None
+    return row, clean
+
+
+def _legacy_records(path, stamp, stats=None):
     """Read the same physical records in the same order for preview and import."""
     import wb_usage_io as journal
+    def read_records(src, archived):
+        valid = skipped = 0
+        for raw in src:
+            parsed = _parse_legacy_line(raw)
+            if parsed is None:
+                if raw.strip():
+                    # An incomplete tail may still be in flight. Do not publish
+                    # a snapshot that drops the last write or an entire source.
+                    if not raw.endswith(b"\n"):
+                        raise ValueError("incomplete legacy ledger tail")
+                    skipped += 1
+                continue
+            valid += 1
+            row, clean = parsed
+            yield archived, row, clean if clean.endswith(b"\n") else clean + b"\n"
+        if skipped and not valid:
+            raise ValueError("legacy ledger contains no valid records")
+        if stats is not None:
+            stats["skipped"] += skipped
+
     if stamp[2]:
         with gzip.open(journal.pruned_path(path), "rb") as archived:
-            for raw in archived:
-                if raw.strip():
-                    yield True, json.loads(raw), raw
+            yield from read_records(archived, True)
     if stamp[0][0]:
         with journal.open_log(path) as src:
-            for raw in src:
-                if raw.strip():
-                    yield False, json.loads(raw), raw if raw.endswith(b"\n") else raw + b"\n"
+            yield from read_records(src, False)
 
 
 def _upgrade_sqlite(file):
@@ -315,7 +345,8 @@ def convert(directory, progress=None, accounts=None, row_progress=None, expected
             cx.execute("BEGIN IMMEDIATE")
             next_percent = 10
             processed = 0
-            for archived, row, raw in _legacy_records(path, stamp):
+            stats = {"skipped": 0}
+            for archived, row, raw in _legacy_records(path, stamp, stats):
                 _insert(cx, state, row, raw, archived)
                 processed += 1
                 if row_progress is not None and processed % _PROGRESS_BATCH == 0:
@@ -335,7 +366,7 @@ def convert(directory, progress=None, accounts=None, row_progress=None, expected
                                         iter(lambda: src.read(1024*1024), b"")))
             if stamp[0][0] or stamp[2]:
                 state["conversion"] = dict(id=secrets.token_hex(12), phase="complete",
-                                           requests=state["requests"], skipped=0)
+                                           requests=state["requests"], skipped=stats["skipped"])
             _save(cx, state)
             cx.commit()
             if progress:
@@ -352,6 +383,8 @@ def convert(directory, progress=None, accounts=None, row_progress=None, expected
         os.chmod(staging, 0o600)
         os.replace(staging, target)
         if progress:
+            if stats["skipped"]:
+                progress("SQLite skipped %d malformed records" % stats["skipped"])
             progress("SQLite conversion complete: %d rows" % state["rows"])
     return state
 
@@ -375,6 +408,60 @@ def retire_legacy(directory, accounts=None):
             if (previous / name).exists():
                 raise ValueError("legacy data conflicts with existing rollback copy")
             os.replace(source, previous / name)
+
+
+# SQLite's busy timeout cannot interrupt a native VFS mutex wait (#129).
+# Track only open/close calls, never the lifetime of a WAL snapshot or a
+# transaction. All runtime ledgers in this process may share the same VFS.
+class _ConnectionGuard:
+    limit = 32
+    stall_seconds = 15
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = {}
+        self.next_warning = 0
+
+    @contextmanager
+    def track(self, phase):
+        token = object()
+        with self.lock:
+            now = time.monotonic()
+            count = len(self.active)
+            oldest, operation = next(iter(self.active.values()), (now, phase))
+            age = now - oldest
+            # Cleanup must always run, even when we refuse new connections.
+            reject = phase == "open" and (count >= self.limit or age >= self.stall_seconds)
+            if reject:
+                warn = now >= self.next_warning
+                if warn:
+                    self.next_warning = now + 60
+            else:
+                self.active[token] = (now, phase)
+        if reject:
+            if warn:
+                try:
+                    print("Ledger SQLite open refused: active=%d oldest=%s %.1fs SQLite=%s; "
+                          "check VFS waits and cloud sync (OneDrive/iCloud); "
+                          "restart if stuck" % (count, operation, age, sqlite3.sqlite_version),
+                          file=sys.stderr)
+                except (OSError, ValueError):
+                    pass
+            raise sqlite3.OperationalError("ledger SQLite connection busy or stalled")
+        try:
+            yield
+        finally:
+            with self.lock:
+                del self.active[token]
+
+
+_connections = _ConnectionGuard()
+
+
+class _LedgerConnection(sqlite3.Connection):
+    def close(self):
+        with _connections.track("close"):
+            super().close()
 
 
 class Reader(io.RawIOBase):
@@ -465,6 +552,10 @@ class Ledger:
         self.accounts_dir = os.path.abspath(accounts) if accounts else None
         self.media_dir = None
         self.anchor = None
+        self._append_gate = threading.Condition()
+        self._writers = []
+        self._flushing = False
+        self.write_batches = self.write_rows = 0
         self._hybrid_lock = threading.Lock()
         self._admission_fault = None
         self._hybrid_writer = None
@@ -493,8 +584,9 @@ class Ledger:
             _save(cx, state)
 
     def connection(self, *, check_same_thread=True):
-        cx = sqlite3.connect(Path(self.file).as_uri()+"?mode=rw", uri=True, timeout=10,
-                             check_same_thread=check_same_thread)
+        with _connections.track("open"):
+            cx = sqlite3.connect(Path(self.file).as_uri()+"?mode=rw", uri=True, timeout=10,
+                                 check_same_thread=check_same_thread, factory=_LedgerConnection)
         try:
             cx.execute("PRAGMA trusted_schema=OFF")
             return cx
@@ -516,8 +608,63 @@ class Ledger:
 
     def append(self, raw):
         row = json.loads(raw)
-        with self.connect(True) as cx:
-            self._append(cx, row, raw)
+        # Cooperative group commit. No background queue survives a return.
+        # The first caller writes immediately. Contending calls share the next
+        # transaction, with backpressure instead of dropping usage on overload.
+        ticket = [row, raw, False, None]
+        gate = self._append_gate
+        with gate:
+            gate.wait_for(lambda: len(self._writers) < 128)
+            self._writers.append(ticket)
+            try:
+                gate.wait_for(lambda: ticket[2] or
+                              (not self._flushing and self._writers[0] is ticket))
+            except BaseException:
+                # An abandoned head cannot lead the next batch. Remove by
+                # identity: identical usage rows are independent submissions.
+                # A ticket already taken by a writer belongs to its transaction.
+                for index, pending in enumerate(self._writers):
+                    if pending is ticket:
+                        del self._writers[index]
+                        gate.notify_all()
+                        break
+                raise
+            if not ticket[2]:
+                self._flushing = True
+                batch = self._writers[:32]
+                del self._writers[:len(batch)]
+            else:
+                batch = None
+        if batch:
+            failure = None
+            try:
+                with self.connect(True) as cx:
+                    for item in batch:
+                        if len(batch) == 1:
+                            self._append(cx, item[0], item[1])
+                            continue
+                        cx.execute("SAVEPOINT usage_row")
+                        try:
+                            self._append(cx, item[0], item[1])
+                        except Exception as exc:
+                            cx.execute("ROLLBACK TO usage_row")
+                            item[3] = exc
+                        cx.execute("RELEASE usage_row")
+            except BaseException as exc:
+                # A commit error must reach every waiter. Never blindly replay.
+                failure = exc
+            finally:
+                with gate:
+                    for item in batch:
+                        item[2] = True
+                        if failure is not None:
+                            item[3] = failure
+                    self.write_batches += 1
+                    self.write_rows += sum(item[3] is None for item in batch)
+                    self._flushing = False
+                    gate.notify_all()
+        if ticket[3] is not None:
+            raise ticket[3]
         return len(raw)
 
     def _file_identity(self):
@@ -691,6 +838,22 @@ class Ledger:
             self._hybrid_identity = identity
             self._hybrid_owner = _HybridOwner(epoch)
             return self._hybrid_owner
+
+    def go_usage_review_count(self):
+        # Holds for missing usage are distinct from unsettled intents.
+        with self.connect() as cx:
+            return cx.execute("SELECT count(*) FROM extra WHERE name='go_usage_review'").fetchone()[0]
+
+    def clear_hybrid_unresolved(self):
+        if self._hybrid_identity is not None:
+            with self._hybrid_write() as cx:
+                cur = cx.execute("DELETE FROM extra WHERE name='hybrid_unresolved'")
+                return int(cur.rowcount or 0)
+        with self._hybrid_lock:
+            self._drop_hybrid_writer()
+            with self.connect(True) as cx:
+                cur = cx.execute("DELETE FROM extra WHERE name='hybrid_unresolved'")
+                return int(cur.rowcount or 0)
 
     def hybrid_counts(self):
         with self.connect() as cx:

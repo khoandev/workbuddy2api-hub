@@ -452,6 +452,34 @@ def _realm(state, realm, where, params):
         params.append(realm)
 
 
+def derived_rates(row):
+    """Use stored values first. A missing counter is distinct from zero."""
+    speed, hit = row.get("tokens_per_sec"), row.get("cache_hit_pct")
+    if row.get("usage_missing"):
+        return speed, hit
+
+    def valid(n):
+        return type(n) in (float, int) and 0 <= n < 1e30
+
+    if speed is None:
+        ms, output = row.get("gen_ms"), row.get("completion_tokens")
+        if valid(ms) and ms >= 1 and valid(output) and output:
+            speed = round(output / (ms / 1000.0), 2)
+    if hit is None:
+        prompt, cached = row.get("prompt_tokens"), row.get("cached_tokens")
+        if valid(prompt) and prompt >= 1 and valid(cached):
+            hit = round(cached * 100.0 / prompt, 1)
+    return speed, hit
+
+
+def fill_rates(row):
+    speed, hit = derived_rates(row)
+    if speed is not None:
+        row["tokens_per_sec"] = speed
+    if hit is not None:
+        row["cache_hit_pct"] = hit
+
+
 def recent(db, state, realm, filters, cap, page, limit):
     where, params = ["id>0"], []
     _realm(state, realm, where, params)
@@ -475,8 +503,26 @@ def recent(db, state, realm, filters, cap, page, limit):
     sql, bindings = _select(state, "raw,id", where, params)
     rows = db.execute(sql + " ORDER BY id DESC LIMIT ? OFFSET ?",
                       bindings + [min(total - offset, limit), offset])
-    return (None if filters else count, total < count, total, pages, page,
-            [json.loads(raw) for raw, _ in rows])
+    page_rows = []
+    has_extra = None
+    for raw, _ in rows:
+        row = json.loads(raw)
+        fill_rates(row)
+        if row.get("realm") in ("codearts", "raccoon") and not row.get("credit"):
+            from wb_credit_sync import estimate_key
+            if has_extra is None:
+                has_extra = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='extra'").fetchone()
+            if has_extra:
+                estimate = db.execute("SELECT data FROM extra WHERE name=? LIMIT 1", (estimate_key(raw),)).fetchone()
+                if estimate:
+                    try:
+                        value = float(estimate[0])
+                        if 0 < value < 5000:
+                            row["credit_estimate"] = value
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+        page_rows.append(row)
+    return None if filters else count, total < count, total, pages, page, page_rows
 
 
 def accounts(db, state, fold):

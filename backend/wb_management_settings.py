@@ -18,12 +18,21 @@ import wb_settings
 import wb_update_request
 import wb_upstream_pool
 import wb_webprompts
+import wb_credit_sync
 
 
 def panel_options(app):
     """Return the non-key fields of the settings response."""
+    manager = getattr(app, "_GATEWAY_MANAGER", None)
+    engine = manager.active_engine() if manager is not None else "unknown"
     return {
         "gateway_wizard": os.environ.get("WB_WIZARD_ENABLED") == "1",
+        "gateway_runtime_engine": engine,
+        "credit_auto_sync": wb_credit_sync.enabled(),
+        "gateway_upgrade_switchable": (
+            os.environ.get("WB_UPGRADE_LAUNCH") == "1"
+            and os.environ.get("WB_UPGRADE_LOCKED") != "1"
+        ),
         "limits": wb_settings.limits_snapshot(app.ACCOUNTS_DIR),
         "reserve_credits": wb_settings.reserve_credits(app.ACCOUNTS_DIR),
         "credit_guard": wb_settings.credit_guard_config(app.ACCOUNTS_DIR),
@@ -47,6 +56,7 @@ def panel_options(app):
         "enable_anthropic_messages": wb_settings.enable_anthropic_messages(app.ACCOUNTS_DIR),
         "tts_enabled": wb_settings.audio_enabled(app.ACCOUNTS_DIR, "tts"),
         "asr_enabled": wb_settings.audio_enabled(app.ACCOUNTS_DIR, "asr"),
+        "tts_stream_enabled": wb_settings.tts_stream_enabled(app.ACCOUNTS_DIR),
         "model_aliases": wb_settings.model_aliases(app.ACCOUNTS_DIR),
         "model_aliases_enabled": wb_settings.model_aliases_enabled(app.ACCOUNTS_DIR),
         "unified_models": wb_settings.unified_models(app.ACCOUNTS_DIR),
@@ -69,6 +79,7 @@ def panel_options(app):
         "codearts": wb_codearts.masked_config(app.ACCOUNTS_DIR),
         "raccoon": wb_raccoon.masked_config(app.ACCOUNTS_DIR),
         "daily_activity": wb_settings.daily_activity_enabled(app.ACCOUNTS_DIR),
+        "intl_checkin": wb_settings.intl_checkin_enabled(app.ACCOUNTS_DIR),
         "daily_chat_web": wb_settings.daily_chat_web(app.ACCOUNTS_DIR),
         "daily_chat_web_timeout":
             wb_settings.daily_chat_web_timeout(app.ACCOUNTS_DIR,
@@ -132,6 +143,7 @@ def panel_options(app):
         "realm_fallback_key_realm": (
             "preference" if wb_settings.realm_fallback_key_is_preference(app.ACCOUNTS_DIR)
             else "pin"),
+        "python_workers": wb_settings.load(app.ACCOUNTS_DIR).get("python_workers", "auto"),
         "chat_concurrency": wb_chat_scheduling.options(app),
         "account_max_concurrent":
             wb_settings.account_max_concurrent(app.ACCOUNTS_DIR),
@@ -477,6 +489,13 @@ def _protocols_and_models(app, handler, payload, reply):
                 "invalid_request_error")
         reply[field] = wb_settings.set_audio_enabled(
             app.ACCOUNTS_DIR, kind, raw)
+    if "tts_stream_enabled" in payload:
+        raw = payload.get("tts_stream_enabled")
+        if not isinstance(raw, bool):
+            return handler._error(400, "tts_stream_enabled must be true or false",
+                                  "invalid_request_error")
+        reply["tts_stream_enabled"] = wb_settings.set_tts_stream_enabled(
+            app.ACCOUNTS_DIR, raw)
     if "model_aliases" in payload:
         try:
             cleaned = wb_settings.set_model_aliases(
@@ -646,6 +665,13 @@ def _identity_and_daily_tasks(app, handler, payload, reply):
                                "invalid_request_error")
         wb_settings.set_daily_activity_enabled(app.ACCOUNTS_DIR, raw)
         reply["daily_activity"] = raw
+    if "intl_checkin" in payload:
+        raw = payload.get("intl_checkin")
+        if not isinstance(raw, bool):
+            return handler._error(400, "intl_checkin must be true or false",
+                               "invalid_request_error")
+        wb_settings.set_intl_checkin_enabled(app.ACCOUNTS_DIR, raw)
+        reply["intl_checkin"] = raw
     if "daily_chat_web" in payload:
         raw = payload.get("daily_chat_web")
         if not isinstance(raw, bool):

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -340,13 +341,68 @@ func (r idleReader) Read(b []byte) (int, error) {
 }
 
 type attemptResult struct {
+	safeRetry bool
 	nativeResult
 	status int
 	kind   string
 }
 
-func (g *gateway) attempt(parent context.Context, p nativePlan, emit func([]byte) error) attemptResult {
+// Only log fixed labels and numbers. Transport errors and upstream messages
+// can contain credentials, proxy addresses or echoed request data.
+func upstreamFailureReason(err error, kind string) string {
+	var dns *net.DNSError
+	var cert *tls.CertificateVerificationError
+	var timeout net.Error
+	switch {
+	case errors.As(err, &dns):
+		return "dns"
+	case errors.As(err, &cert):
+		return "tls_certificate"
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
+		return "eof"
+	default:
+		return kind
+	}
+}
+
+func upstreamFailureCode(detail []byte) int64 {
+	var envelope struct {
+		Code  json.RawMessage `json:"code"`
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(detail, &envelope) != nil {
+		return 0
+	}
+	var nested struct {
+		Code json.RawMessage `json:"code"`
+	}
+	_ = json.Unmarshal(envelope.Error, &nested)
+	for _, raw := range []json.RawMessage{envelope.Code, nested.Code} {
+		var n json.Number
+		if json.Unmarshal(raw, &n) == nil {
+			if v, err := n.Int64(); err == nil && v != 0 {
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+func (g *gateway) attempt(parent context.Context, p nativePlan, emit func([]byte) error) (out attemptResult) {
 	u := p.Upstream
+	started := time.Now()
+	var err error
+	var httpStatus int
+	var code int64
+	defer func() {
+		if out.kind == "" || parent.Err() != nil {
+			return
+		}
+		log.Printf("Go WorkBuddy upstream kind=%s reason=%s upstream_http=%d status=%d code=%d proxy=%t elapsed_ms=%d",
+			out.kind, upstreamFailureReason(err, out.kind), httpStatus, out.status, code, u.Proxy != "", time.Since(started).Milliseconds())
+	}()
 	bad := attemptResult{status: 502, kind: "invalid_plan"}
 	if len(u.Body) == 0 || (u.Encoding != "" && u.Encoding != "identity" && u.Encoding != "gzip") {
 		return bad
@@ -381,8 +437,8 @@ func (g *gateway) attempt(parent context.Context, p nativePlan, emit func([]byte
 	g.mu.Lock()
 	g.attempts++
 	g.mu.Unlock()
-	timer := time.AfterFunc(budget(u.HeaderMS, 30*time.Second), func() { cancel(errHeader) })
-	started := time.Now()
+	timer := time.AfterFunc(budget(u.HeaderMS, defaultHeaderTimeoutSeconds*time.Second), func() { cancel(errHeader) })
+	started = time.Now()
 	res, err := g.upstream.RoundTrip(g.trace(req))
 	timer.Stop()
 	if err == nil && g.deep != nil && g.deep.pool != nil && u.AccountUID != "" {
@@ -405,7 +461,7 @@ func (g *gateway) attempt(parent context.Context, p nativePlan, emit func([]byte
 			}
 		}
 	}
-	out := attemptResult{status: 502, kind: "transport_error"}
+	out = attemptResult{status: 502, kind: "transport_error"}
 	var dialErr *upstreamDialError
 	if errors.As(err, &dialErr) {
 		out.kind = "dial_error"
@@ -413,30 +469,25 @@ func (g *gateway) attempt(parent context.Context, p nativePlan, emit func([]byte
 	}
 	if err == nil {
 		defer res.Body.Close()
+		httpStatus = res.StatusCode
 		if res.StatusCode != 200 {
 			// Small error responses (including 429) can return the socket
 			// to the pool. Bound both the diagnostic read and its duration.
 			var detail []byte
 			if res.ContentLength != 0 && res.ContentLength <= 16384 {
 				stop := time.AfterFunc(250*time.Millisecond, func() { cancel(errBody) })
-				detail, _ = io.ReadAll(io.LimitReader(res.Body, 16385))
+				var readErr error
+				detail, readErr = io.ReadAll(io.LimitReader(res.Body, 16385))
+				if g.deep != nil && readErr == nil && len(detail) <= 16384 {
+					var envelope map[string]json.RawMessage
+					if json.Unmarshal(detail, &envelope) == nil && envelope != nil {
+						out.safeRetry = envelope["usage"] == nil && envelope["choices"] == nil && envelope["output"] == nil && envelope["content"] == nil && (envelope["message"] != nil || envelope["error"] != nil)
+					}
+				}
 				stop.Stop()
 			}
-			if g.deep != nil && len(detail) <= 16384 && strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "json") {
-				var failure struct {
-					Code  int `json:"code"`
-					Error struct {
-						Code int `json:"code"`
-					} `json:"error"`
-				}
-				if json.Unmarshal(detail, &failure) == nil {
-					if failure.Code == 0 {
-						failure.Code = failure.Error.Code
-					}
-					if failure.Code != 0 {
-						log.Printf("Go upstream HTTP %d, code %d", res.StatusCode, failure.Code)
-					}
-				}
+			if len(detail) <= 16384 && strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "json") {
+				code = upstreamFailureCode(detail)
 			}
 			out.kind = "unexpected_status"
 			if res.StatusCode >= 400 && res.StatusCode <= 599 {
@@ -446,10 +497,10 @@ func (g *gateway) attempt(parent context.Context, p nativePlan, emit func([]byte
 			return out
 		}
 		if !p.Stream {
-			bodyTimer := time.AfterFunc(budget(u.BodyMS, 180*time.Second), func() { cancel(errBody) })
+			bodyTimer := time.AfterFunc(budget(u.BodyMS, defaultBodyTimeoutSeconds*time.Second), func() { cancel(errBody) })
 			defer bodyTimer.Stop()
 		}
-		src := idleReader{res.Body, budget(u.IdleMS, 180*time.Second), cancel}
+		src := idleReader{res.Body, budget(u.IdleMS, defaultIdleTimeoutSeconds*time.Second), cancel}
 		out.nativeResult, err = translateNative(p, src, emit)
 		out.kind = "stream_error"
 		if err == nil && ctx.Err() == nil {
@@ -672,7 +723,8 @@ func (g *gateway) runNative(w streamWriter, r *http.Request, id string, p native
 		outcome, out.status, out.kind = "client_aborted", 499, "client_aborted"
 	case context.Cause(ctx) == errLease:
 		outcome, out.status, out.kind = "unresolved", 503, "lease_expired"
-	case out.kind == "http_error" || out.kind == "invalid_plan" || out.kind == "dial_error":
+	case out.kind == "http_error" || out.kind == "invalid_plan" || out.kind == "dial_error" ||
+		out.kind == "header_timeout" || out.kind == "transport_error":
 		outcome = "failed"
 	case out.kind != "" && len(out.Usage) > 0:
 		outcome = "upstream_aborted"

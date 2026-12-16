@@ -268,6 +268,14 @@ class RaccoonNativeTests(unittest.TestCase):
         ids = {m["id"] for m in R.model_entries(cfg)}
         self.assertIn("raccoon-8c4485", ids)
         self.assertIn("sn-kimi-k3", ids)
+        catalog_path = os.path.join(self.accounts_dir, "raccoon", "provider-catalog.json")
+        self.assertTrue(os.path.exists(catalog_path), catalog_path)
+        with open(catalog_path, encoding="utf-8") as fh:
+            persisted = json.load(fh)
+        routed = persisted["accounts"]["10086"]["models"]
+        self.assertIn("raccoon-8c4485", routed)
+        self.assertIn("sn-kimi-k3", routed)
+        self.assertNotIn("raccoon-image-gen", routed)
 
         parsed = R._parse_catalog({
             "categories": [{
@@ -720,6 +728,11 @@ class RaccoonNativeTests(unittest.TestCase):
             self.assertEqual(resp.status, 502)
             self.assertNotEqual(resp.status, 401)
             self.assertIn("upstream token expired", data["error"]["message"])
+
+    def test_desktop_user_agent_no_hub_signature(self):
+        self.assertNotIn("workbuddy2api", R.USER_AGENT.lower())
+        self.assertIn("Mozilla/5.0", R.USER_AGENT)
+        self.assertIn("Electron/", R.USER_AGENT)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@
 This project is for protocol research and personal use only. Prefer the official client, do not use your primary account, and do not resell or share access.
 
 <p align="center">
-  <a href="https://github.com/niyouqianma/workbuddy2api-hub/releases"><img src="https://img.shields.io/badge/Release-v2.7.2-2496ED?style=flat-square" alt="Version 2.7.2"></a>
+  <a href="https://github.com/niyouqianma/workbuddy2api-hub/releases"><img src="https://img.shields.io/badge/Release-v2.7.3-2496ED?style=flat-square" alt="Version 2.7.3"></a>
   <img src="https://img.shields.io/badge/Python-3.9+-blue.svg?style=flat-square" alt="Python">
   <img src="https://img.shields.io/badge/API-OpenAI_Compatible-412991?style=flat-square" alt="OpenAI API">
   <img src="https://img.shields.io/badge/Dual_Realm-Intl_&_CN-0DBD8B?style=flat-square" alt="Dual Realm">
@@ -30,7 +30,7 @@ This project is for protocol research and personal use only. Prefer the official
   <img src="https://img.shields.io/badge/Maintenance-Resumed-0DBD8B?style=flat-square" alt="Maintenance resumed">
 </p>
 
-> **v2.7.2 正式版**修复了历史用量清理、积分额度统计和账号误冷却问题。[Windows x64 整理版](https://github.com/niyouqianma/workbuddy2api-hub/releases/download/v2.7.2/WorkBuddy2API-windows-x64-v2.7.2.zip)，解压后双击 `WorkBuddy2API.exe`。从 v2.6.1 升级可继续使用 Python，登录后再决定是否转换账本。升级前请停服备份，阅读[升级、回滚与已知限制](https://github.com/niyouqianma/workbuddy2api-hub/blob/v2.7.2/docs/hybrid/Upgrade-2.7.0.md)。上方徽章标示稳定版。
+> **v2.7.3 正式版**补齐 Go 独立网关断流恢复、11-128 渠道指纹清洗、动态模型目录与免费模型计费修复，并解决 Codex `/v1/responses` 400、小浣熊桌面 UA 拦截、HTTPS 反代退登录死循环及未决账单解锁等问题。[Windows x64 整理版](https://github.com/niyouqianma/workbuddy2api-hub/releases/download/v2.7.3/WorkBuddy2API-windows-x64-v2.7.3.zip)，解压后双击 `WorkBuddy2API.exe`。从 v2.6.1 升级可继续使用 Python，登录后再决定是否转换账本。升级前请停服备份，阅读[升级、回滚与已知限制](https://github.com/niyouqianma/workbuddy2api-hub/blob/v2.7.3/docs/hybrid/Upgrade-2.7.0.md)。上方徽章标示稳定版。
 
 > **Go 内核用不了？** [查看切回 Python 及回退旧版的详细步骤](#go-内核无法使用时如何回退)。优先推荐 v2.6.1，也可选择 v2.4.1。
 
@@ -39,7 +39,7 @@ This project is for protocol research and personal use only. Prefer the official
 - **标准 API 兼容**：将 WorkBuddy（国际版/国内版）、CodeArts 与商汤小浣熊（Raccoon）封装为标准 OpenAI 格式（Chat Completions / Responses），无缝支持 Codex、Claude Code、NextChat 等各类客户端。
 - **开箱即用与多端部署**：便携版免装环境（Windows 自带精简运行时），支持 Docker、NAS（群晖/飞牛）一键部署及 OpenWrt 路由器固件。
 - **多账号池与出口隔离**：支持浏览器 OAuth 快速导入、每账号独立出口代理槽绑定、设备指纹隔离、自动故障转移与配额轮转。
-- **自动化福利与签到**：内置国内版成长任务、星巴克 / 记者节运营活动、小程序任务、加油站签到与猫猫旅行，支持国际版每日活跃会话、CodeArts 与小浣熊自动签到；手机 App 对话、公众号关注与公益捐赠等必须真实完成的任务只提示、不伪造。
+- **自动化福利与签到**：内置国内版成长任务、星巴克 / 记者节运营活动、小程序任务、加油站签到与猫猫旅行，支持国际版每日活跃会话、国际版每日签到（默认开启，可在任务页关闭，升级时保留已关闭的设置）、CodeArts 与小浣熊自动签到；手机 App 对话、公众号关注与公益捐赠等必须真实完成的任务只提示、不伪造。
 - **可视化管理看板**：提供 Web 仪表盘，支持实时请求日志、Token/积分透视、多 API Key 权限分发（模型/账号白名单）与额度护栏。
 - **一键工作台启动**：`start-workbuddy-all.bat` 先用 `--probe-only` 检查端口上的实例是否健康，未运行才拉起网关并打开 WorkBuddy 工作台，避免重复启动或误连陌生服务。
 
@@ -49,7 +49,42 @@ This project is for protocol research and personal use only. Prefer the official
 
 ---
 
+## Python 经典内核的智能调度（开发中）
+
+在「设置 → 并发与调度设置 → Python 运行模式」中选择，保存后重启网关。新安装及没有设置 `python_workers` 的用户默认使用智能自动。已经手动指定 1、2、4 或 8 的用户保留原设置。调整 Python 调度不会切换网关内核。
+
+| 模式 | 计算子进程 | 积分查询与账号刷新 |
+| --- | --- | --- |
+| 智能自动（推荐） | 启动时为 0，持续出现计算拥堵才增加，最多 8 个 | 按资源和任务数量并行，合计最多 4 路 |
+| 节能模式 | 始终为 0 | 串行，适合低内存设备 |
+| 高性能模式 | 根据资源预启动并保留最多 4 个 | 根据资源设置上限，最多 4 路 |
+| 自定义 | 可选 0、2、4、8 | 独立选择 1 至 4 路 |
+
+智能自动每秒检查计算压力。首次扩容要求连续两次出现本地计算重叠，且主进程在每个采样周期消耗至少 0.6 秒 CPU 时间。已有子进程时，持续排队才会继续增加。空闲满 60 秒开始逐个释放，满 180 秒释放全部空闲子进程。每 5 秒重新检查可用内存和 CPU 数量，Linux 会尝试读取进程 CPU 集及 cgroup v2 限额。无法确定资源时采用保守配置。
+
+停服后也可编辑 `settings.json`。`python_workers` 支持 `"auto"`、`"eco"`、`"performance"`，或自定义对象 `{"processes": 1, "threads": 3}`。为兼容旧设置，`processes` 为 1 表示只运行主进程，对应面板中的 0 个子进程。数字 2、4、8 表示额外的子进程数。网络并发仅影响批量任务，不改变对话并发上限。
+
+- 主进程负责 HTTP、账号选择、配额、上游调用、流式传输和 SQLite 结算。子进程分担消息整理、工具配对、Responses 输入和 Messages 内容转换、大块 SSE 解析、长文本 Token 估算、账号模型排行和较大范围的积分换算。小块流式内容继续在当前请求中处理。子进程失败时只重算本地任务。
+- 批量刷新账号、查余额和可选的活跃余额刷新共享最多 4 个并发查询名额，仍遵守原有批次间隔。积分估算和回填由主进程协调。
+- 面板显示主进程及子进程的 PID、并发、CPU 和 RSS。Windows、Linux 支持采样，首次采样 CPU 显示为横线。主进程显示对话并发，子进程显示本地任务数。
+- Python 存活探针可用 `/health/live`，完整信息仍用 `/health`。内置 TLS 子进程运行中退出后，自动模式会在后续请求到来时按 5、15、30、60、300 秒间隔尝试恢复。设置 `WB_BRIDGE_RECOVERY=0` 关闭恢复。
+
+- 子进程默认 RSS 上限 256 MiB，可通过 `WB_WORKER_RSS_MB` 设置，最低 64 MiB。超过阈值后在空闲时回收，任务执行期间可能暂时超过阈值。每分钟采样一次，最多保存 24 小时内存统计，重启后重新计数。总内存峰值统计 Python 主进程与计算子进程，不含 TLS Bridge。
+- Python 经典内核 SQLite 用量账本采用并发合并提交。首条直接写入，等待中的记录每批最多 32 条，队列上限 128 条，提交完成才返回写入结果。
+
+本地验收可运行 `python tests/hybrid/bench_python_workers.py`。持续观测可运行 `python tests/hybrid/soak_python_workers.py --seconds 36000 --workers 4`。两者使用临时数据库和模拟上游。长时间测试请为临时 SQLite 账本预留足够的磁盘空间。
+
+## 活跃账号余额自动刷新
+
+设置环境变量 `WB_CREDIT_AUTO_SYNC=1` 并重启，可为有新请求的账号自动刷新余额。默认关闭。通常在请求结束 15 秒后刷新，同一账号至少间隔 60 秒，小浣熊默认 90 秒。CodeArts 和小浣熊缺少单次积分时，近期请求中的 ≈ 为余额差值按用量分摊的估算。其他客户端并发使用同一账号会影响估算，请以上游账单为准。
+
 ## Go 内核无法使用时，如何回退
+
+升级到测试版 4 后，使用任一内核首次进入面板都要重新确认一次，包括在测试版 3 已经确认过的浏览器。弹窗会检测实际运行的内核，单独提示下次启动的选择。检测失败时请点击「重新检测」。选择继续当前内核无需重启，查看独立项目不会关闭选择框。
+
+当前两个仓库同步维护内核及面板。首次登录时，面板检测正在运行的内核，单独显示下次启动选择。检测超时可重试。使用模拟数据测试时，Go 可直接回退到 v2.6.1，无需先切换到 Python。回退前请停服并完整备份。
+
+使用统一启动器且未锁定内核时，在「设置 → 网关内核」中可以来回切换。Go 切换到 Python 会等待在途请求结束并自动重启。Python 切回 Go 需保存选择后重启启动器或容器。切换沿用当前账号、配置和 SQLite 账本，建议操作前做一次全量备份。若有未决结算，请先核对账本。
 
 **如果升级后无法启动，或常用客户端在 Go 下反复报错，优先试用当前版本的 Python 内核。** 如果仍然无法使用，建议先退回 [**v2.6.1**](https://github.com/niyouqianma/workbuddy2api-hub/releases/tag/v2.6.1)。此前一直稳定使用 2.4 系列的用户，也可以选择 [**v2.4.1**](https://github.com/niyouqianma/workbuddy2api-hub/releases/tag/v2.4.1)。
 
@@ -87,7 +122,7 @@ This project is for protocol research and personal use only. Prefer the official
 
 4. **核对结果。** 登录面板，核对版本、账号数量、API Key 权限和历史用量，再测试普通对话与流式输出。确认可用前请保留新旧两份备份。需要停留在旧版时，请保持版本固定，避免自动更新切回 `latest`。
 
-更多说明请参阅[升级与回滚指南](https://github.com/niyouqianma/workbuddy2api-hub/blob/v2.7.2/docs/hybrid/Upgrade-2.7.0.md)。上游服务异常或账号受限时，回退版本也可能无法恢复调用。
+更多说明请参阅[升级与回滚指南](https://github.com/niyouqianma/workbuddy2api-hub/blob/v2.7.3/docs/hybrid/Upgrade-2.7.0.md)。上游服务异常或账号受限时，回退版本也可能无法恢复调用。
 
 ---
 
@@ -114,7 +149,7 @@ This project is for protocol research and personal use only. Prefer the official
 
 ### 2. Docker 部署
 
-**升级至 v2.7.2** 时，请在原 Compose 项目中保留卷、端口和密钥，使用镜像默认入口。确认镜像可拉取后，按下方 Compose 示例部署。稳定版用户可使用一键脚本或将示例中的标签改为 `:latest`。
+**升级至 v2.7.3** 时，请在原 Compose 项目中保留卷、端口和密钥，使用镜像默认入口。确认镜像可拉取后，按下方 Compose 示例部署。稳定版用户可使用一键脚本或将示例中的标签改为 `:latest`。
 
 **方式一：稳定版一键脚本**
 
@@ -133,7 +168,7 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/niyouqianma/wo
 ```yaml
 services:
   wb-proxy:
-    image: ghcr.io/niyouqianma/workbuddy2api-hub:v2.7.2
+    image: ghcr.io/niyouqianma/workbuddy2api-hub:v2.7.3
     container_name: wb-proxy
     restart: unless-stopped
     ports:
@@ -163,7 +198,7 @@ python -X utf8 backend/wb_proxy.py --port 8788
 
 - **源码目录**。启动脚本保留在根目录。Python 模块位于 `backend/`，其中包括 `backend/wb_webgateway/`。看板入口为 `frontend/dashboard.html`，静态资源位于 `frontend/web/`，Go 网关模块位于 `gateway/`。
 - **数据目录**。源码新装默认使用 `data/accounts/` 和 `data/usage/`。已有的根目录 `accounts/` 和 `usage/` 会自动识别，可继续原地使用，无需搬迁。如果根目录和 `data/` 都存在实际数据，启动器会停止。请先分别备份，核对后只保留一套活动数据。
-- **发行与部署**。常规发行包、Docker 镜像和 OpenWrt 包内部沿用扁平布局，原有挂载保持不变。Windows 整理版请参阅[迁移指南](https://github.com/niyouqianma/workbuddy2api-hub/blob/v2.7.2/release/windows_clean.md)。
+- **发行与部署**。常规发行包、Docker 镜像和 OpenWrt 包内部沿用扁平布局，原有挂载保持不变。Windows 整理版请参阅[迁移指南](https://github.com/niyouqianma/workbuddy2api-hub/blob/v2.7.3/release/windows_clean.md)。
 
 源码用户如需运行 Go 网关，先在仓库根目录构建，再用根目录启动脚本运行。Windows PowerShell 示例：
 
@@ -228,6 +263,22 @@ CodeArts 的模型 ID 按上游目录**精确匹配**：`deepseek-v4.1-flash` �
 在「设置 → 系统与维护 → 数据备份与恢复」可下载全量 ZIP，包含账号、设置、完整用量流水（含归档段）和已配置的订阅桥数据。备份里的账号凭证与 API Key 应私下保管。
 
 导入 ZIP 后先校验，再点「安排恢复」。下一次重启网关时替换对应数据目录，恢复前的数据保留在各数据目录的 `.wb-data-backup/<备份 ID>/previous/`。如果备份里有面板密码，重启后使用备份中的密码登录。
+
+### Go 开发分支可选设置
+
+以下开关适用于 Go 分支开发构建，新安装默认关闭。可在管理面板的内核设置中保存四项 Go 策略，查看实际生效值。环境变量优先，设为 1 开启，设为 0 关闭，移除后重启恢复配置文件的设置。本机面板免密只能通过环境变量开启。
+
+| 环境变量 | 作用 |
+|---|---|
+| `WB_PANEL_LOOPBACK_OPEN` | 允许通过本机回环地址直接访问管理面板。推理 API 仍按原配置鉴权。仅限可信单用户电脑，其他本机进程也能管理面板。共享主机、反向代理和端口转发环境请勿开启。 |
+| `WB_GO_AUTO_ROUTE` | 未指定出口时，按模型、账号权限和出口优先级选择国内版、国际版、CodeArts 或小浣熊。可能改变计费，仍受 API Key 权限约束。 |
+| `WB_GO_AUTO_TRIM` | 请求超出 10,200,000 字节预算时尝试裁剪较早的历史消息，可能丢失上下文。 |
+| `WB_GO_CONTEXT_GUARD` | 对 CodeArts 预估上下文用量，必要时降低输出上限或提前返回错误。 |
+| `WB_GO_RETRY_TRANSIENT` | 对返回明确 JSON 错误且没有输出和用量的 500、502、503、504 尝试换号一次。上游仍可能计费，谨慎开启。 |
+
+流式输出中断且上游未返回用量时，Go 独立网关会在账本记录异常并保留该密钥的预留额度。面板显示待核对笔数。请对照上游账单核实，缺失用量不代表免费。数据库写入失败仍会暂停接单。
+
+Go 原生 Chat、Responses、Messages 的入口上限默认 32 MiB，可通过 `max_payload_mb` 调整。请求超过入口上限会直接返回 413，自动裁剪只处理已经接收的请求。
 
 ## 二、账号接入与 API Key 权限
 
@@ -366,7 +417,7 @@ python -X utf8 tests/run_all.py            # 全部套件
 python -X utf8 tests/run_all.py realm      # 只跑名字里含 realm 的
 ```
 
-- 383 个套件：289 个 Python + 94 个 JS；JS 需要 PATH 上有 `node`，缺失时会跳过并提示。
+- 384 个套件：290 个 Python + 94 个 JS；JS 需要 PATH 上有 `node`，缺失时会跳过并提示。
 - `tests/_mobile_check.py` 是独立的 Playwright 手机/桌面布局检查器（需自行安装 Playwright），按需手动运行，不在上面的套件集里。
 - `tests/_visual_recent.py` 是同一类手动检查器：用合成 fixture 起一份 1480 宽的「请求列表」，验证失败徽章点开的详情弹窗、四个过滤下拉真的把参数发到 `/usage/recent`，并把列表 / 弹窗 / 筛选条截图写到系统临时目录的 `wb-visual-recent/`。
 - CI（`.github/workflows/tests.yml`）跑同一条命令：Ubuntu 上 python 3.9 与 3.12（3.9 是本项目声称的最低版本），Windows 上 python 3.12；推送 `v*` tag 时额外断言 **tag == 源码版本**（`-ci` 演练 tag 豁免）。

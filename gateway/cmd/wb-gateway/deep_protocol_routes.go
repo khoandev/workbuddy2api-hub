@@ -5,11 +5,8 @@ import (
 	"strings"
 )
 
-func protocolResponses(body, out protocolObject) ([]protocolObject, error) {
-	if _, ok := body["store"].(bool); body["store"] != nil && !ok {
-		return nil, errProtocolField
-	}
-	if trunc := body["truncation"]; trunc != nil && trunc != "disabled" {
+func protocolResponses(body, out protocolObject, names *protocolToolNames) ([]protocolObject, error) {
+	if trunc := body["truncation"]; trunc != nil && trunc != "disabled" && trunc != "auto" {
 		return nil, errProtocolField
 	}
 	if inc := body["include"]; inc != nil {
@@ -151,7 +148,12 @@ func protocolResponses(body, out protocolObject) ([]protocolObject, error) {
 				}
 				args = protocolObject{"input": s}
 			}
-			call, err := protocolCall(id, chatString(item["name"]), args)
+			name, tool := names.resolve(chatString(item["name"]), chatString(item["namespace"]))
+			_, declared := names.byWire[name]
+			if item["namespace"] != nil && (chatString(item["namespace"]) == "" || declared && item["namespace"] != tool.namespace) {
+				return nil, errProtocolTool
+			}
+			call, err := protocolHistoryCall(id, name, args)
 			if err != nil {
 				return nil, err
 			}

@@ -219,6 +219,16 @@ def validate_chat_concurrency(data):
     return dict(mode=mode, limit=limit, wait_seconds=wait)
 
 
+def set_python_workers(accounts_dir, value):
+    import wb_workers
+    if not wb_workers.valid_config(value):
+        raise ValueError("invalid python_workers preset or process/thread count")
+    with _lock:
+        data = load(accounts_dir)
+        data["python_workers"] = value
+        save(accounts_dir, data)
+
+
 def set_chat_concurrency(accounts_dir, value):
     if not isinstance(value, dict):
         raise ValueError("chat_concurrency must be an object")
@@ -3049,6 +3059,28 @@ def set_audio_enabled(accounts_dir, kind, enabled):
     return enabled
 
 
+def tts_stream_enabled(accounts_dir):
+    """Whether /v1/audio/speech may answer with PCM as it is generated.
+
+    Off by default, and a client still has to ask for it per request: an
+    installation that predates this setting keeps buffering the whole clip and
+    answering with a Content-Length, exactly as it did before. Turning it on
+    only widens what a client can ask for; it never changes an existing
+    request's response.
+    """
+    return load(accounts_dir).get("tts_stream_enabled") is True
+
+
+def set_tts_stream_enabled(accounts_dir, enabled):
+    """Persist the TTS streaming switch and return its boolean value."""
+    enabled = bool(enabled)
+    with _lock:
+        data = load(accounts_dir)
+        data["tts_stream_enabled"] = enabled
+        save(accounts_dir, data)
+    return enabled
+
+
 def filter_models_by_key(accounts_dir):
     """Whether /v1/models hides models the requesting key may not use.
 
@@ -3580,6 +3612,24 @@ def set_daily_activity_enabled(accounts_dir, enabled):
     with _lock:
         data = load(accounts_dir)
         data["daily_activity"] = enabled
+        save(accounts_dir, data)
+    return enabled
+
+
+def intl_checkin_enabled(accounts_dir):
+    """Default on for new and upgraded installs. Never act on unreadable settings."""
+    settings = load(accounts_dir)
+    if "intl_checkin" in settings:
+        return settings["intl_checkin"] is True
+    return not settings_load_error(accounts_dir)
+
+
+def set_intl_checkin_enabled(accounts_dir, enabled):
+    """Persist the international daily check-in switch. Returns the boolean."""
+    enabled = bool(enabled)
+    with _lock:
+        data = load(accounts_dir)
+        data["intl_checkin"] = enabled
         save(accounts_dir, data)
     return enabled
 
@@ -4895,6 +4945,24 @@ def set_ip_blacklist(accounts_dir, entries):
 
 
 GATEWAY_ENGINE_KEY = "gateway_engine"
+GO_OPTIONS = ("go_auto_route", "go_auto_trim", "go_context_guard", "go_retry_transient")
+
+
+def go_options(accounts_dir):
+    data = load(accounts_dir)
+    return {key: data.get(key) is True for key in GO_OPTIONS}
+
+
+def save_go_options(accounts_dir, changes):
+    if not changes or any(k not in GO_OPTIONS or type(v) is not bool for k, v in changes.items()):
+        raise ValueError("expected Go option booleans only")
+    with _lock:
+        data = load(accounts_dir)
+        data.update(changes)
+        save(accounts_dir, data)
+        return go_options(accounts_dir)
+
+
 GATEWAY_ENGINE_VALUES = ("python", "go")
 GATEWAY_NATIVE_ROUTES_KEY = "gateway_native_routes"
 GATEWAY_NATIVE_ROUTE_VALUES = ("chat", "responses", "messages")

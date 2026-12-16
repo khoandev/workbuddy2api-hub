@@ -17,10 +17,20 @@ var diskCodeArtsSeeds = []string{
 	"Qwen3-VL-235B", "Qwen3.5-397B-A17B-VL", "Qwen3.6-27B-VL",
 }
 
+const defaultRaccoonUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) RaccoonDesktop/1.1.0 Chrome/130.0.6723.118 Electron/33.2.0 Safari/537.36"
+
+func raccoonUserAgent() string {
+	if v := strings.TrimSpace(os.Getenv("WB_RACCOON_USER_AGENT")); v != "" {
+		return v
+	}
+	return defaultRaccoonUserAgent
+}
+
 type diskThirdPartyConfig struct {
 	endpoint, version string
 	hidden            bool
 	ttl               float64
+	maxConcurrent     int
 }
 
 func diskThirdPartySettings(realm string, cfg diskFields) (diskThirdPartyConfig, error) {
@@ -34,13 +44,20 @@ func diskThirdPartySettings(realm string, cfg diskFields) (diskThirdPartyConfig,
 		if !cfg.read("model_unusable_ttl_seconds", &c.ttl) || c.ttl < 0 || c.ttl > 604800 {
 			return c, errDiskPolicy
 		}
+		if !cfg.read("max_concurrent", &c.maxConcurrent) || c.maxConcurrent < 0 || c.maxConcurrent > 20 {
+			return c, errDiskPolicy
+		}
 	} else {
+		c.maxConcurrent = 2
 		base := os.Getenv("WB_RACCOON_LLM_BASE")
 		if base == "" {
 			base = "https://xiaohuanxiong.com/api/web/llm/v2"
 		}
 		c.endpoint = strings.TrimRight(base, "/") + "/chat/completions"
 		if !cfg.read("include_upstream_hidden", &c.hidden) || !cfg.read("client_version", &c.version) {
+			return c, errDiskPolicy
+		}
+		if !cfg.read("max_concurrent", &c.maxConcurrent) || c.maxConcurrent < 0 || c.maxConcurrent > 10 {
 			return c, errDiskPolicy
 		}
 		c.version = strings.TrimSpace(c.version)
@@ -108,7 +125,7 @@ func (c diskThirdPartyConfig) account(d diskCredential, realm, proxy string) (di
 		}
 		a.Headers = map[string]string{"Authorization": "Bearer " + token, "Accept": "application/json", "Cache-Control": "no-cache",
 			"x-client-name": "@raccoon/office-desktop", "x-client-platform": "desktop-windows-x64",
-			"x-client-version": c.version, "x-client-channel": "official", "User-Agent": "workbuddy2api-hub-raccoon/1.0"}
+			"x-client-version": c.version, "x-client-channel": "official", "User-Agent": raccoonUserAgent()}
 	}
 	return a, true
 }
@@ -130,6 +147,7 @@ func diskThirdPartyRows(dir, realm string, cfg diskFields, slots map[string]stri
 		return nil, nil
 	}
 	docs := readCredentials(dir, realm)
+	catalog := readProviderCatalogModels(dir)
 	var rows []dispatch.Account
 	for _, id := range diskProviderIDs(docs) {
 		d := docs[id]
@@ -166,13 +184,21 @@ func diskThirdPartyRows(dir, realm string, cfg diskFields, slots map[string]stri
 		a.Weight = max(1, min(100, stamp.weight))
 		a.Priority = info.Priority
 		a.Expires = stamp.until
+		a.MaxConcurrent = c.maxConcurrent
 		for _, mid := range info.DisabledModels {
 			stamp.denied[strings.ToLower(strings.TrimSpace(mid))] = true
 		}
 		for mid := range unavailable[id] {
 			stamp.denied[mid] = true
 		}
-		if realm == "codearts" {
+		discovered := catalog[id]
+		if len(discovered) > 0 {
+			for _, mid := range discovered {
+				if !stamp.denied[strings.ToLower(mid)] {
+					a.Models = append(a.Models, mid)
+				}
+			}
+		} else if realm == "codearts" {
 			for _, mid := range diskCodeArtsSeeds {
 				if !stamp.denied[strings.ToLower(mid)] {
 					a.Models = append(a.Models, mid)
@@ -185,7 +211,7 @@ func diskThirdPartyRows(dir, realm string, cfg diskFields, slots map[string]stri
 			// A positive glob cannot express a denied subset. The autonomy
 			// filter also discards wildcard grants when any denial is present.
 			if c.hidden && len(stamp.denied) == 0 {
-				a.Models = append(a.Models, "sn-?*")
+				a.Models = append(a.Models, "raccoon-*", "sn-?*")
 			}
 		}
 		if len(a.Models) > 0 {

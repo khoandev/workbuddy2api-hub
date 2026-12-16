@@ -18,7 +18,7 @@
 This project is for protocol research and personal use only. Use the official client whenever possible, do not log in with your primary account, do not share accounts, and do not use this for commercial resale.
 
 <p align="center">
-  <a href="https://github.com/niyouqianma/workbuddy2api-hub/releases"><img src="https://img.shields.io/badge/Release-v2.6.1-2496ED?style=flat-square" alt="Version 2.6.1"></a>
+  <a href="https://github.com/niyouqianma/workbuddy2api-hub/releases"><img src="https://img.shields.io/badge/Release-v2.7.3-2496ED?style=flat-square" alt="Version 2.7.3"></a>
   <img src="https://img.shields.io/badge/Python-3.9+-blue.svg?style=flat-square" alt="Python">
   <img src="https://img.shields.io/badge/API-OpenAI_Compatible-412991?style=flat-square" alt="OpenAI API">
   <img src="https://img.shields.io/badge/Dual_Realm-Intl_&_CN-0DBD8B?style=flat-square" alt="Dual Realm">
@@ -33,7 +33,7 @@ This project is for protocol research and personal use only. Use the official cl
 - **Standard API Compatibility**: Exposes WorkBuddy (International and China editions), Huawei Cloud CodeArts, and SenseTime Raccoon as OpenAI-compatible endpoints (Chat Completions and Responses), so they work directly with Codex, Claude Code, NextChat, and other clients.
 - **Ready to Run Anywhere**: Includes a portable Windows build with a bundled minimal Python runtime, one-line Docker deployment, NAS setups (Synology / fnOS), and OpenWrt router packages (`.ipk` / `.apk`).
 - **Multi-Account Pool & Egress Isolation**: Import accounts via browser OAuth, bind each account to its own HTTP/SOCKS5 proxy slot, isolate device fingerprints, and rotate quotas with automatic failover.
-- **Automated Perks & Check-ins**: Runs CN growth tasks, Starbucks / Journalists' Day promo events, mini-program tasks, gas station check-ins, and Cat Travel, plus International daily active sessions and CodeArts / Raccoon auto check-ins. Tasks that require real human interaction (mobile app chats, WeChat official account follows, charity donations) only show a reminder and are never faked.
+- **Automated Perks & Check-ins**: Runs CN growth tasks, Starbucks / Journalists' Day promo events, mini-program tasks, gas station check-ins, and Cat Travel, plus International daily active sessions, International daily check-in (on by default, configurable on the Tasks page, preserves opt-outs on upgrade) and CodeArts / Raccoon auto check-ins. Tasks that require real human interaction (mobile app chats, WeChat official account follows, charity donations) only show a reminder and are never faked.
 - **Web Dashboard**: Built-in UI for live request logs, token and credit tracking, per-key permission controls (model and account allowlists), and quota guardrails.
 - **One-Click Workspace Launch**: `start-workbuddy-all.bat` runs `--probe-only` first to check if a healthy instance is already listening before starting the gateway and launching the WorkBuddy app, preventing duplicate instances or accidental connections to an unknown process.
 
@@ -52,7 +52,7 @@ If you need the older Python application, try [**v2.6.1**](https://github.com/ni
 1. Pause automatic updates, drain requests and stop the gateway. Save the complete current data directory, all mounted volumes, Compose configuration and `.env`. Restoring a snapshot will omit later changes. If you lack a compatible backup, prefer switching engines.
 2. On Windows, extract the older release into a separate directory, restore a working copy of its matching data and run `start-wb-proxy.bat`.
 3. In Docker, pin `ghcr.io/niyouqianma/workbuddy2api-hub:v2.6.1` or `ghcr.io/niyouqianma/workbuddy2api-hub:v2.4.1`. Point the mounts at copies of the old data, keep your ports, and use the image's default entrypoint. Run `docker compose pull wb-proxy`, then `docker compose up -d --no-build wb-proxy`. Never share writable storage between instances.
-4. Check the version, accounts, key permissions, usage history and streaming responses before resuming traffic. Keep both backups. See the [rollback guide](https://github.com/niyouqianma/workbuddy2api-hub/blob/v2.7.2/docs/hybrid/Upgrade-2.7.0.md).
+4. Check the version, accounts, key permissions, usage history and streaming responses before resuming traffic. Keep both backups. See the [rollback guide](https://github.com/niyouqianma/workbuddy2api-hub/blob/v2.7.3/docs/hybrid/Upgrade-2.7.0.md).
 
 ---
 
