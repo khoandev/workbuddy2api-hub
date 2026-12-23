@@ -37,30 +37,42 @@ func protocolHints(route string, body, out protocolObject) error {
 		}
 		if v := body["reasoning"]; v != nil {
 			r := chatMap(v)
-			if r == nil || !protocolKeys(r, "effort") {
+			if r == nil || !protocolKeys(r, "effort summary generate_summary exclude max_tokens") {
 				return errProtocolField
 			}
-			if r["effort"] != nil {
-				if body["reasoning_effort"] != nil || body["reasoningEffort"] != nil {
-					return errProtocolInput
-				}
+			if r["effort"] != nil && body["reasoning_effort"] == nil && body["reasoningEffort"] == nil {
 				out["reasoning_effort"] = r["effort"]
 			}
 		}
 		if v := body["enable_thinking"]; v != nil {
 			enabled, ok := v.(bool)
-			if !ok || body["thinking"] != nil {
+			if !ok {
 				return errProtocolInput
 			}
-			kind := "disabled"
-			if enabled {
-				kind = "enabled"
+			if body["thinking"] == nil {
+				kind := "disabled"
+				if enabled {
+					kind = "enabled"
+				}
+				out["thinking"] = protocolObject{"type": kind}
 			}
-			out["thinking"] = protocolObject{"type": kind}
 		}
 	case "responses":
 		if v := body["background"]; v != nil && v != false {
 			return errProtocolField
+		}
+		if v := body["enable_thinking"]; v != nil {
+			enabled, ok := v.(bool)
+			if !ok {
+				return errProtocolInput
+			}
+			if body["thinking"] == nil && out["thinking"] == nil {
+				kind := "disabled"
+				if enabled {
+					kind = "enabled"
+				}
+				out["thinking"] = protocolObject{"type": kind}
+			}
 		}
 		// max_tool_calls limits hosted tool invocations. Only client-executed
 		// definitions pass protocolTools, so the hosted count is always zero.
@@ -71,8 +83,10 @@ func protocolHints(route string, body, out protocolObject) error {
 			}
 		}
 	case "messages":
-		if v := body["speed"]; v != nil && v != "standard" {
-			return errProtocolField
+		if v := body["speed"]; v != nil {
+			if _, ok := v.(string); !ok {
+				return errProtocolField
+			}
 		}
 		if v := body["cache_control"]; v != nil {
 			m := chatMap(v)
@@ -83,13 +97,31 @@ func protocolHints(route string, body, out protocolObject) error {
 		if v := body["context_management"]; v != nil {
 			m := chatMap(v)
 			edits, ok := m["edits"].([]any)
-			if !ok || len(edits) != 0 || !protocolKeys(m, "edits") {
+			if !ok || !protocolKeys(m, "edits") {
 				return errProtocolField
+			}
+			for _, item := range edits {
+				if chatMap(item) == nil {
+					return errProtocolField
+				}
 			}
 		}
 		if v := chatMap(body["metadata"])["user_id"]; v != nil {
 			if _, ok := v.(string); !ok {
 				return errProtocolInput
+			}
+		}
+		// Anthropic Messages API (effort beta): top-level effort mirrors the
+		// chat route's reasoning.effort. Newer Claude Code sends both
+		// thinking: {"type":"adaptive"} and top-level effort together, so do
+		// not reject when thinking is also present.
+		if v := body["effort"]; v != nil {
+			s, ok := v.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				return errProtocolInput
+			}
+			if out["reasoning_effort"] == nil {
+				out["reasoning_effort"] = strings.ToLower(strings.TrimSpace(s))
 			}
 		}
 	}

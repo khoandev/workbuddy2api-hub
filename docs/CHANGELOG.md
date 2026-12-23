@@ -1,3 +1,97 @@
+## v2.8.5
+
+- **账号表新增「入库时间」列（默认隐藏）**：位于「今日用量」与「操作」之间（第 14 列，`acct-col-added`），使用新偏好键 `wb.accounts.hiddenColumns.v3`（兼容迁移旧 `v2` 并追加隐藏该列）；点击「显示列」可开启，展示 `MM-DD HH:MM`，悬停查看完整秒级时间，按 `addedAt` 原始 Unix 秒级时间戳排序，补齐英/繁词条。
+- **修复 Go 托管模式下华为云 CodeArts / 小浣熊缺少定时 token 保活（关闭 #208）**：`wb_scheduler.py` 允许 30 分钟 CodeArts 保活与 60 分钟小浣熊保活在 `WB_GO_PARENT=1` 托管模式下继续运行（Go 仅接管 WorkBuddy OAuth 续期，不覆盖第三方临时凭证）。
+- **修复 Go 内核 CodeArts `/v1/models` 缺失模型元数据（关闭 #206）**：`wb_codearts.py` 的 `fetch_models()` 在调用 `wb_provider_catalog.save_models()` 时补齐 `metadata`（含 `maxInputTokens` / `maxOutputTokens` / `supportsImages` / `descriptionZh` / `credits`，缺失时回落 `_wb_catalog_limits`），与小浣熊及 Go `readProviderCatalogMetadata()` 对齐。
+- **合入社区 PR #207 / #209 / #210 / #211 / #212 / #213 / #214（感谢 @CHEN-JINJIN 与 @chy007-fun）**：
+  - `#207`（@CHEN-JINJIN）修复模型目录单/批量连通性测试缺面板 Token 报 `401`；
+  - `#209`（@chy007-fun）在线 `/v3/config` 目录不再混入 `models[]` 已下架或无有效 `credits` 的模型；
+  - `#210`（@chy007-fun）「网关模型清单」勾选约束 `/v1/models`、`/codex/models` 发现（有效 `X-Panel-Token` 旁路过滤）；
+  - `#211`（@chy007-fun）`PriceRefresher` 启动补抓过期价格、首次失败 15 分钟内重试、未定价候选上限放宽至 8；
+  - `#212`（@chy007-fun）Windows `pythonw` 无控制台父进程拉起的子进程增加 `CREATE_NO_WINDOW`，Go stderr 转发至 `proxy.log`；
+  - `#213`（@chy007-fun）SQLite 账本 `Reader.readinto()` 容忍历史 JSONL 迁移留下的字节空洞，避免 `missing ledger event` 导致反复全表重扫；
+  - `#214`（@chy007-fun）总览国际版/国内版积分卡片恢复「7天内到期 XX 积分」副行（无临期自动隐藏）。
+
+## v2.8.4
+
+- **修复 Go 内核 SSE 单次写超时过短（关闭 #203）**：`streamWriter.deadline()` 中 SSE 单次写期限由 `1s` 调整为默认 `30s`（`atomic.Int64`，与普通响应和 `ipcConn.Write` 一致），避免长推理流在短时客户端背压下被误判为 `client_aborted / 499 / usage_missing=true`；`TestT018StalledSSE` 保留 1s 超时快速释放槽位校验，新增 `TestStreamWriterSSESurvivesBackpressureOverOneSecond` 验证阻塞写超 1.3s 仍完整送达。
+- **修复 Go 托管面板模式下 `POST /mcp` 鉴权与 `/v1/tools/*` 转发失败（关闭 #205）**：
+  - Go 侧从 `panelPath` 排除 `/mcp`，在 `serveAux` 新增 `POST /mcp`（`GET` 返回 `405 Allow: POST`），并新增 `deep_mcp.go` 原生实现 JSON-RPC 2.0 协议层；生图/改图/生视频（含 `wait=true` 轮询与默认模型回退、`args["realm"]` 校验透传、`WB_POOL_SCOPE=text` 拦截）走 Go 原生调度与账本结算，`list_generation_models` / `get_credit_balance` / `strip_watermark` 复用 Go 辅助函数（读取 `watermark.min_blank_px` / `max_pixels`），仅 `get_model_remaining` 转发至私有 Python worker。
+  - Python 侧在 `_accept_hybrid_request()` 校验并剥离 `x-wb-internal-*` 头前记录 `self._hybrid_verified = True`（`handle_one_request()` 重置），修复 `/v1/tools/{search,fetch,search_fetch}` 恒返 `404`；托管面板路径始终强制 `allowed_tools=("get_model_remaining",)` 并同步过滤 `tools/list`，`_mcp_get_model_remaining` 增加 Key `models` 白名单过滤。
+  - `generate_video` `wait=true` 遇 `401/403/404/410` 立即返回错误、客户端取消返回 `HTTP 499`；`/v1/tools/*` 转发保留 `X-Realm`；`auxMedia` 默认区回退改为确定性顺序。
+- **更新双内核 CLI / VSCode / SDK 身份版本**：CLI 升至 `2.191.3` 并补发 `X-Agent-Core: agent-cli`（`_OFFICIAL_HEADER_SPELLING` 同步补录），VSCode 升至 `1.151.1` / `4.12.44272834`，Node OpenAI SDK 指纹升至 `7.2.0`。
+- **修复 Python 与前端近期审查发现的边界 bug**：
+  - `wb_classic_tools.py` 修复 `_has_re2_unsupported_pattern` 在字符类内转义未清除 `class_start` 的漏判，并补齐 `(?P=)` / `(?#)` / `(?x)` / `\G` / `\Z` / `\R` / `\h` / `\K` 检测；
+  - `wb_gateway_policy.py` 与 `wb_classic_limits.py` 统一优先判断 `refresh_revocation_confirmed`；
+  - `wb_accounts.py` `_package_expire_epoch` 优先解析 RFC3339/ISO-8601 显式时区偏移，无偏移时再按北京时间（UTC+8）解析；
+  - `frontend/dashboard.html` 修复 `wbModalDialog` 的 i18n 语言判定（`'zh'` / `'zh-Hant'` / `'en'`）、弹窗 padding 内点击误关闭，并新增 `#wbModalTextarea` 保留多行 JSON 换行。
+
+## v2.8.3
+
+- **修复总览页 `/?tab=overview` 请求列表 5 秒不自动刷新**：`recentRequestsVisible()` 改为按 `#recentRequestsSection` 实际所在页面容器（`#pageOverview` / `#pageGateway`）判定，同时兼容旧控制台布局，恢复第 1 页每 5 秒增量轮询，同时避免在无请求列表的 `/?tab=gateway` 模型目录页空跑轮询。
+- **合入 PR #201：区分上游会话吊销与本地登录过期（关联 #199）**：统一 Python 与 Go 对明确吊销证据（`refresh token revoked` / `externalRevocation`，排除 `false`/`0`、HTML、5xx 及单纯 `12153` / `invalid_grant`）的判定与脱敏摘要；修复 Go 刷新吊销后重启误恢复、在途旧成功回包覆盖吊销标记及积分明细切号竞态；账号页与积分明细明确提示「会话已吊销」，并在国内版选择 `CLI` 或加入自动切换时显示风险提示。
+- **合入 PR #200：可选开启 Go 网关 `403 / 11140` 自动停用账号**：新增环境变量 `WB_GO_DISABLE_ON_11140=1`（默认关闭，保持 12 小时冷却）；Go 托管面板下收到国内/国际版精确 `HTTP 403` + `code=11140` 时跳过 `11-128` 抢救、立即终止本次请求并透出 `11140`，通过面板 `note_restricted()` 停用模型调用与定时任务，面板暂不可用时先持久化停用屏障至 SQLite 账本 `extra`。
+
+## v2.8.2
+
+- **修复双内核 `400 / 11133` 截断 `tool_calls` 问题**：Python 经典内核（`wb_classic_tools.py`）与 Go 原生内核（`deep_protocol_content.go`）均识别并剔除截断工具调用、配对 `tool` 结果及因此变空的 assistant 消息，同时保留仅含 `arguments` 的旧版 `function_call` 续片。
+- **修复双内核 `400 / 11133 / 400001` 工具 JSON Schema `pattern` 校验失败**：Go 原生内核（`deep_protocol_tools.go`）补齐 `pattern` 规范化，将 `\uXXXX` / 代理对 / 裸代理码点转为 RE2 `\x{...}` 并用 `regexp.Compile()` 校验，编译失败或非字符串时移除该约束；Python 经典内核（`wb_classic_tools.py`）补齐 RE2 不兼容语法（前后瞻、反向引用等）检测与剔除，保留 `\\`、`\Q...\E` 与字符类内字面量。
+- **补齐 Go 原生内核 `11-128` 分级内容抢救（完成 Issue #190 全部 6 项）**：新增 `deep_rescue.go` 并接入 `deep_engine.go` / `native_transport.go`，支持 Stage 1–3（`split_system` / `strip_system` / `neutral_minimal`）同号重试、30 分钟 TTL / 1024 条 LRU 缓存与过期/失效回退原样，`custom` 提示词模式自动退出；不污染原对象、独立于换号预算、不影响结算。
+- **合入社区 PR #194 / #195 / #196 / #197 / #198 / #182（含审查与安全加固）**：
+  - `#194` SQLite 查询计划、看板汇总与日志批写优化（修复尾块拼接与索引查询边界）；
+  - `#195` 经典内核 SSE 流式编解码与泄漏过滤优化；
+  - `#196` 出站连接池、图片格式判定与配置/面板缓存优化（加固状态键与缓存读取）；
+  - `#197` 控制台表格回流风暴、首屏阻塞与轮询重绘优化（保留 14 列布局与列宽修复）；
+  - `#198` 新增可选「水墨布局」，并与「传统布局」「新导航布局」（默认）组成三套并列布局；「黑白」拆分为独立配色选项（支持浅色/深色/跟随系统）；
+  - `#182` 小浣熊网关每日积分领取、面板按钮与定时任务（解决 Issue #159，补充路径穿越防护与输出目录创建）。
+- **控制台交互与界面优化**：全部 40 处原生浏览器 `confirm`/`alert`/`prompt` 替换为统一站内弹窗 `<dialog id="wbModalDialog">`（国内版导入后两个任务提示合并为双勾选单弹窗）；右上角语言切换改为下拉菜单（简体中文 / 正體中文 / English），与主题菜单双向互斥；收起重复的顶栏「默认出口」切换及新导航布局顶栏视图切换（水墨布局仅保留总览标题栏切换）；总览「网关默认出口」卡片改为简约 2×2 渠道直选按钮（当前出口绿色高亮，其余中性灰描边，去掉重复大字标题）。
+
+## v2.8.1
+
+- **默认启用轻量结算模式（不锁死）**：严格未决锁模式开关 `strict_settlement` 默认关闭——上游中途断流/未返回 usage 时**不会**把网关锁成 503，仅记一条不阻断请求的 `go_usage_review` 供面板核对，当次返回 502，后续请求照常放行（仅真正的 SQLite 存储/完整性故障才阻断，瞬态 `SQLITE_BUSY` 会先自动重试 3 次）；`?key=` 查询参数现在也可走原生路由；鉴权校验先于结算锁返回 401，免费模型不受结算锁阻断（且以实时目录价格为准）。
+- **新增 `GET /codex/models` 接口**：为 Codex 客户端提供独立模型清单。
+- **新增「当日到期积分硬优先」开关**：默认关闭；开启后存在今日到期积分包时按到期时间从早到晚集中消耗，保留冷却/并发/日限额保护。
+- **新增「出站提示词双向脱敏」**：Python 与 Go 双内核同步支持请求/响应脱敏与白名单放行。
+- **模型页新增批量连通性测试**：支持并发测试与中止。
+- **小浣熊（Raccoon）12 月更新对齐**：`hourly_limit` 默认改为 0（关闭）；`200009` 登录态失效与 `1000007` 余额不足业务码识别；每日积分校验跳过 `points <= 0` 并优先 `created_at`；Kimi-K3 采样参数预修正；内容审核业务码归类为 `content_blocked` 返回 400 不冷却账号；控制面认证携带 `X-Client-Device-ID` 且聊天路径严格剥离。
+- **华为云 CodeArts 12 月更新对齐**：移除已下线的福利种子模型（`deepseek-v4-flash-0731`、`deepseek-v4-pro-0813`）；补充参数错误识别并拒绝 `top_p <= 0`；CloudWAF 拦截不冷却/不轮换账号；Go 侧补齐模型名归一、9.5 MiB 图片前置拦截与 `max_tokens` 前置钳制。
+- **合入社区 PR #193/#192 与 Issue #190 改进（轻量兼容版）**：`/v1/messages` 支持顶层 `effort`（兼容 `thinking.type="adaptive"`）、放宽消息级 `cache_control` 与未知子键、支持空 `cch=;` 计费头清洗（大小写无关）；保留仅含 `arguments` 的旧版 `function_call` 续片（Go + Python）；WorkBuddy `429+6004` 模型上限冷却持久化至 SQLite `extra`（轻量模式 best-effort 不锁全局，支持旧 `limit-events.jsonl` 幂等迁移与尾换行补齐）；`403/11140` 整号冷却 12h、`401`/`dial_error`/`header_timeout`/无正文 5xx 支持未输出前切号；`unexpected_status` 不再入 `unresolved`；瞬态 `SQLITE_BUSY` 在 `ledger.writeLocked` 内短退避重试且不毒化 `storageFault`；SSE 顶层 `credit` 严格校验数值并独立判断 token usage 缺失。
+- **控制台与账号导入修复**：支持单账号 snake_case（Cockpit 格式）国内版导入（含 `auth_raw.domain`）；拆出独立「任务」列（14 列布局）、活动改用横排短标签、补齐内容最小列宽与表头居中并修复冻结列/隐藏列宽与排序索引；修复 `#gwReview` 按钮初始文案与纯待核对提示语义；隐藏列偏好键升版为 `wb.accounts.hiddenColumns.v2`。
+- **修复 `_scan_daily_usage` 旧状态字典缺少 `requests/ok_tokens/cached` 键导致的 `KeyError`**，并在 `release/portable.txt` 补齐 `wb_redact.py`。
+
+## v2.8.0
+
+- `#186` / `#187` **修复 Go 内核统一模型对外名被 API Key 模型准入误拒**：API Key 的 `models` 白名单同时匹配客户端请求的统一对外名与解析后的真实模型 ID，并补充请求列表 `unified_name` 标记。
+- `#180` **小浣熊每日积分改为只探测，停用错误的首登奖励签到路径**：保留已有 `daily_grant` 账单主判定（已验证对现有账号准确）；没有当天账单时读取 `setting_info.daily_point_claim`，`claimed` 作为补充确认、`claimable` 显示「待领取 / 需官方客户端人机验证」。不再从每日流程调用桌面/移动一次性 `login/points/grant`，也不伪造或代提交 `daily-claim`。定时日志、账号操作和设置开关改为「探测 / 待领取 / 未到账」，不再声称网关已代签到。
+- `#188` **修复 Go 内核小浣熊与 CodeArts 的 Codex 工具转换**：`/v1/responses` 携带 `namespace` / `custom` 工具时复用公共工具映射与返回事件转换，解决返回 400 的问题。
+- `#189` **Go 内核记录 WorkBuddy 6004 额度耗尽事件**：将有效重置时间（晚于当前且 ≤ 7 天）的 HTTP 429 `6004` 额度事件写入 `limit-events.jsonl`，与 Python 看板 `/usage/remaining` 兼容。
+- `#185` **修复 Go 内核 `[WARN] Go usage/policy update failed` 持续刷屏并补齐诊断信息**：修复 `UsageObserver.observe()` 中误引用未定义变量 `app` 导致 Go 结算事件回放抛 `NameError` 的问题（改为 `self.p.apply_credit_to_account`）；日志打印具体异常信息，`_admin()` 非 200 错误附带 HTTP 状态码与响应片段，Go `/policy` 拒绝时记录具体原因。
+- `#184` **放宽 Go 内核 `/v1/messages` 对 `speed` 与 `context_management.edits` 的校验**：支持 Claude Code CLI 2.1.332 发送的 `speed: "fast"` 及非空 `context_management.edits`（仅校验字段类型并避免透传上游），解决全量 400 问题。
+- `#183` **修复 Go 内核凭证刷新时约 1 秒的 `503 admission denied` 竞态并区分小时限额 429 文案**：当候选账号凭证文件刚被改写导致快照失效时，立即触发一次重载并在首轮 `AcquireLive` 短暂等待新 policy 发布（最长 1.5s）；全部候选账号仅因滚动 1 小时调用预算被拦截时返回 `hourly limit reached (retry after Xs)`。
+- `#179` **补齐小浣熊不可关闭思考模型的边界兜底与 `level_4` 映射**：目录中 `can_disable=false` 的模型（如 `sn-minimax-m4`、`sn-glm-5-4` 等 7 个）在收到 `off` / `none` / `thinking.type=disabled` 时自动回落至目录最低非关闭档（默认 `level_1`），含 `level_4` 与 `level_5` 的模型将 `high` 映射为 `level_4`、`max` 映射为 `level_5`（Python + Go 双内核同步）。
+
+## v2.7.9
+
+- `#179` **小浣熊思考档位适配**：支持官方 `params.raccoon_thinking` 与通用 `reasoning_effort` → `raccoon_thinking_level`（`off`/`low`/`medium`/`high`），并在模型目录与 Go `/v1/models` 元数据中补充支持档位与默认档位，解决无法关闭或调节小浣熊深度思考的问题。
+- `#176` **历史价格时间线定期压缩**：`wb_pricing.compact_timeline()` 在写入与定时巡检时自动将过往日期的价格事件原子压缩为每个模型每日一条快照（保留 `.bak` 备份并通过回放自检），避免长期运行后 `pricing-timeline.jsonl` 体积膨胀。
+- `#174` / `#172` / `#173` **后台线程命名与大跨度 `/usage` 汇总让路**：Linux 下通过 `prctl(PR_SET_NAME)` 同步底层 OS 线程名便于 `top -H` / `ps -L` 定位；大跨度归档汇总加入自适应定时让路（cooperative yield）与阶段进度日志，降低高负载下对请求线程的 GIL 抢占。
+- `#169` **便携版更新下载代理与断线重试**：`wb_update_portable` 自动复用已配置的更新代理槽，并在下载瞬断或连接异常时自动重试，提升弱网与代理环境更新成功率。
+- `#168` **Go 网关兼容 CodeBuddy CLI 客户端字段**：Go `/v1/chat/completions` 路由放行 CodeBuddy CLI 扩展提示字段，消除客户端请求误报 400。
+- **CodeArts / 小浣熊账号页对齐 WorkBuddy 版式（#171）**：两张账号表统一 13px 字号 / 11px 表头与列宽，支持「显示列」弹窗持久化和批量操作，收拢活动状态/错误截断/悬浮全文及表头排序。
+- **小浣熊（Raccoon）完整客户端指纹与账号级风控保护（#171）**：Python 与 Go 统一携带桌面端 `@raccoon/office-desktop`、`X-Stainless-*` 与会话/轮次头并去除控制面 `X-Client-Device-ID`；新增滚动 1 小时调用预算（默认 40 次/小时，可用 `WB_RACCOON_HOURLY_LIMIT` 调整），`200108`/`200109` 账号级风控后 Go/Python 同步整号冷却停手（4h/12h）。
+- **取消已停发的国际版每日活跃任务**：配合上游已切换为客户端每日签到的积分规则，移除国际版每日活跃任务与相关调度，保留国际版每日签到。
+- **管理面板「智能体」入口暂时下线提示**：点击「能力与任务 → 智能体」及顶部导航智能体入口时弹出暂时下线提示弹窗。
+
+## v2.7.8
+
+- `#163` 修复 Go 原生内核 `/v1/responses` 入参校验过严导致 Codex CLI 多轮历史报错 400 的问题：支持 `reasoning_text`、缺 `text` 的 `summary` 条目、空 `input_text`、`refusal`、响应内容块容错、`role: "function"`、空 `input` 的 `custom_tool_call`、`agent_message`、`local_shell_call` / `shell_call` / `web_search_call` / `file_search_call` / `code_interpreter_call` / `mcp_call` / `mcp_list_tools` / `item_reference` 回执（且不再清空后续 `function_call` 前的 `pending` 推理内容），并放宽 `include`、`stream_options`（`include_usage` / `include_obfuscation`）、`presence_penalty`、`frequency_penalty`、`conversation`、`max_tokens: 0` 等字段。
+- `#162` 补充 `glm-5.4` 上下文窗口与默认档位元数据，放宽 Go 网关对 GLM 常见字段（`thinking.clear_thinking`、`thinking.type="adaptive"`、`enable_thinking` 与 `thinking`/`reasoning_effort` 共存、空串 `reasoning_effort`）的协议校验。
+- `#161` 修复账号重新登录及导入合并时未显式携带备注等字段会覆盖清空已有配置的问题：在 `AccountPool.add()` 与 `normalise_import_row()` 中完整保留并传递 `note`、`group`、`weight`、`disabledModels`、`poolScope` 与 `proxySlot`。
+- `#165` / `#166` 修复 `/usage` 价格时间线摘要重复全量计算与卡死/高 CPU 线程问题：`_object_digest()` 扩展至 512 槽位 LRU 并为长列表按行缓存紧凑 JSON（保持逐字节一致的 SHA-1），`_pricing_inputs()` / `_pricing_timeline_digest()` 增设记忆与锁保护，`pricing-timeline.jsonl` 后续变更写入紧凑 `delta` 行；`usage_snapshot()` 改为单飞去重 + 有界后台异步刷新（`ttl > 0` 最多等待 `_SNAP_STALE_WAIT = 2.0s`，超时即放行旧缓存避免阻塞请求线程，同时保持 `_json_cached` ETag 语义）。
+- `#164` 优化大请求体内存与延迟：`prompt_fingerprint()` 改为单遍流式 SHA-256（消除对 `msgs` 与 `msgs[:-1]` 的重复全量序列化），`_read_payload()` 支持有界 `Content-Encoding: gzip` 解压并直接基于 `bytes` 解析 JSON。
+- `#167` 优化面板 5 秒全局轮询：将 `applyAllTableSorts(true)` 限定为只扫描当前激活页（`.main-page.active table`），并在切换页签时立即补齐表格排序。
+- 精简重写中英文 README（移除旧版与冗余说明，开头补充 `ardeyouxipianyi/workbuddy2api-hub` 原作者延续开发与赞助联系方式）。
+
 ## v2.7.7
 
 - 优化升级向导与「设置 → 网关内核」文案：移除引导迁移至独立 Go 仓库的外链，清晰标注 Python 经典内核（稳定 · 推荐）与 Go 原生内核（性能好，仍可能存在少量 Bug、稳定性不如 Python）的定位差异，两者共用账号、配置与 SQLite 账本并支持随时切换。

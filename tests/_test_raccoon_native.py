@@ -401,8 +401,12 @@ class RaccoonNativeTests(unittest.TestCase):
         self.assertEqual(detail["balance"]["remain"], 1234.5)
         self.assertGreater(len(detail["sources"]), 0)
 
+        # 旧账单模式仍是主判定；新版状态与首登奖励都不能干扰它。
+        self.state.income_items[0]["created_at"] = R._beijing_iso()
         chk = R.checkin(cfg, "10086")
         self.assertTrue(chk["ok"], chk)
+        self.assertEqual(chk["status"], "already")
+        self.assertFalse(any("/login/points/grant" in path for _, path in self.state.requests))
 
         R.set_note(cfg, "10086", "测试备注")
         R.set_tasks_enabled(cfg, "10086", False)
@@ -461,6 +465,47 @@ class RaccoonNativeTests(unittest.TestCase):
         self.assertEqual(chk_scoped["total"], 1)
         ka_scoped = R.keepalive(cfg, uids=["10091"])
         self.assertIn("已检查 1 个账号", ka_scoped["message"])
+
+    def test_09b_daily_claim_probe_never_claims_first_login_rewards(self):
+        cfg = R.save_config(self.accounts_dir, {
+            "enabled": True,
+            "credits_auto_claim": True,
+        })
+        R.import_credentials(cfg, {
+            "uid": "10086",
+            "access_token": make_jwt("10086", exp_offset=7200),
+        })
+        self.state.income_items = []
+        self.state.recent_items = []
+        self.state.device_state = "bound"
+        self.state.daily_claim = {
+            "enabled": True, "status": "claimable", "points": 300,
+        }
+        pending = R.checkin(cfg, "10086")
+        self.assertFalse(pending["ok"])
+        self.assertEqual(pending["status"], "claimable")
+        self.assertIn("人机验证", pending["message"])
+        self.assertFalse(any("/login/points/grant" in path for _, path in self.state.requests))
+        self.assertFalse(any("/daily-claim" in path for _, path in self.state.requests))
+
+        self.state.daily_claim["status"] = "claimed"
+        claimed = R.checkin(cfg, "10086")
+        self.assertTrue(claimed["ok"])
+        self.assertEqual(claimed["status"], "already")
+        self.assertIn("客户端状态确认", claimed["message"])
+        self.assertFalse(any("/login/points/grant" in path for _, path in self.state.requests))
+
+        # 旧账单模式不变；非布尔 enabled 不得被当成新版状态。
+        self.state.daily_claim = {"enabled": "true", "status": "claimable"}
+        self.state.income_items = [{
+            "biz_type": "daily_grant", "points": 300,
+            "created_at": R._beijing_iso(),
+        }]
+        billed = R.checkin(cfg, "10086")
+        self.assertTrue(billed["ok"])
+        self.assertEqual(billed["status"], "already")
+        self.assertNotIn("daily_claim", billed)
+        self.assertFalse(any("/login/points/grant" in path for _, path in self.state.requests))
 
     def test_10_dynamic_distribution_and_429_backoff(self):
         from unittest import mock
@@ -733,6 +778,224 @@ class RaccoonNativeTests(unittest.TestCase):
         self.assertNotIn("workbuddy2api", R.USER_AGENT.lower())
         self.assertIn("Mozilla/5.0", R.USER_AGENT)
         self.assertIn("Electron/", R.USER_AGENT)
+
+    def test_chat_full_sdk_fingerprint_and_session_ids(self):
+        """chat 必须带官方桌面端三组指纹：SDK、桌面身份、Session/Turn。"""
+        cfg = R.save_config(self.accounts_dir, {"enabled": True})
+        h = R._sdk_client_headers(cfg)
+        self.assertEqual(h["User-Agent"], "AsyncOpenAI/Python 2.8.0")
+        self.assertEqual(h["X-Stainless-Lang"], "python")
+        self.assertEqual(h["X-Stainless-Package-Version"], "2.8.0")
+        self.assertEqual(h["x-client-name"], "@raccoon/office-desktop")
+        self.assertEqual(h["x-client-channel"], "official")
+        self.assertNotIn("X-Client-Device-ID", h)
+
+        body = {"messages": [{"role": "user", "content": "same-conversation"}]}
+        s1 = R._conversation_session_id("u1", body)
+        s2 = R._conversation_session_id("u1", body)
+        self.assertEqual(s1, s2)
+        self.assertTrue(s1.startswith("sess-0-"))
+        s3 = R._conversation_session_id("u1", {"messages": [{"role": "user", "content": "another"}]})
+        self.assertNotEqual(s1, s3)
+        s4 = R._conversation_session_id("u2", body)
+        self.assertNotEqual(s1, s4)
+
+    def test_risk_control_cooldown_and_keepalive_skip(self):
+        """200109 整号冷却 >=4h，200108 >=12h，普通 429 不受影响。"""
+        cfg = R.save_config(self.accounts_dir, {"enabled": True, "credits_auto_claim": False})
+        R.import_credentials(cfg, {"input": json.dumps({"uid": "rc-risk", "access_token": make_jwt("rc-risk", exp_offset=7200)})})
+        pool = R.pool_for(cfg["accounts_dir"], trigger_auto=False)
+        acct = pool.accounts[0]
+        acct.cool_until = 0.0
+        delay = pool.note_rate_limit(acct, "检测到异常调用或非官方客户端访问，账号已临时限制使用 [200109]")
+        self.assertGreaterEqual(delay, 4 * 3600)
+        self.assertGreaterEqual(acct.cool_until, time.time() + 4 * 3600 - 5)
+        other = pool.accounts[0]
+        other.cool_until = 0.0
+        delay = pool.note_rate_limit(other, "存在异常调用 [200108]")
+        self.assertGreaterEqual(delay, 12 * 3600)
+        # keepalive 冷却期内不发起网络动作
+        result = R.keepalive(cfg)
+        self.assertEqual(result["refreshed"], 0)
+        from unittest import mock
+        with mock.patch.object(R.threading, "Thread") as thread:
+            R._maybe_auto_checkin(pool)
+        thread.assert_not_called()
+
+    def test_risk_control_code_classifier(self):
+        self.assertEqual(R._risk_control_code('{"code":200109,"message":"x"}'), "200109")
+        self.assertEqual(R._risk_control_code('{"error":{"code":"200108"}}'), "200108")
+        self.assertEqual(R._risk_control_code("检测到异常调用或非官方客户端访问"), "200109")
+        self.assertEqual(R._risk_control_code("user_model_rate_limited"), "")
+        self.assertEqual(R._risk_control_code("普通文本提到 code 200999"), "")
+
+    def test_catalog_parses_raccoon_thinking_and_persists_metadata(self):
+        import wb_provider_catalog
+        parsed = R._parse_catalog({
+            "models": [{
+                "name": "sn-deepseek-v4-1-flash-1214",
+                "display_name": "DeepSeek V4.1 Flash",
+                "tags": [],
+                "params": {
+                    "context_window": 180000,
+                    "max_tokens": 80000,
+                    "raccoon_thinking": {
+                        "managed": True,
+                        "supported": True,
+                        "can_disable": True,
+                        "default_level": "off",
+                        "display_levels": [
+                            {"value": "level_1", "label": "Minimal"},
+                            {"value": "level_3", "label": "Medium"},
+                            {"value": "level_5", "label": "Max"},
+                        ],
+                    },
+                },
+            }],
+        })
+        self.assertEqual(len(parsed), 1)
+        self.assertTrue(parsed[0]["reasoning"])
+        self.assertEqual(parsed[0]["reasoning_efforts"], ["low", "medium", "max"])
+        self.assertTrue(parsed[0]["reasoning_can_disable"])
+        entry = R._format_model_entry(parsed[0], 1700000000)
+        self.assertTrue(entry["supports_reasoning"])
+        self.assertEqual(entry["reasoning_efforts"], ["low", "medium", "max"])
+        self.assertTrue(entry["reasoning_can_disable"])
+
+        with tempfile.TemporaryDirectory() as folder:
+            ok = wb_provider_catalog.save_models(
+                folder, "rc1", ["sn-deepseek-v4-1-flash-1214"],
+                metadata={
+                    "sn-deepseek-v4-1-flash-1214": {
+                        "supportsReasoning": True,
+                        "reasoning": {"supportedEfforts": ["low", "medium", "max"], "canDisableThinking": True},
+                    }
+                },
+            )
+            self.assertTrue(ok)
+            with open(os.path.join(folder, wb_provider_catalog.CATALOG_FILE), encoding="utf-8") as fh:
+                doc = json.load(fh)
+            self.assertEqual(doc["accounts"]["rc1"]["models"], ["sn-deepseek-v4-1-flash-1214"])
+            self.assertEqual(doc["metadata"]["sn-deepseek-v4-1-flash-1214"]["reasoning"]["supportedEfforts"], ["low", "medium", "max"])
+
+    def test_build_chat_body_maps_reasoning_effort_to_raccoon_thinking_level(self):
+        cfg = R.save_config(self.accounts_dir, {"enabled": True})
+        for effort, want in (("minimal", "level_1"), ("low", "level_1"), ("medium", "level_3"), ("high", "level_5"), ("max", "level_5"), ("none", "off")):
+            body, _ = R.build_chat_body({
+                "model": "sn-deepseek-v4-1-flash-1214",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": effort,
+            }, config=cfg)
+            self.assertEqual(body.get("raccoon_thinking_level"), want)
+            self.assertNotIn("reasoning_effort", body)
+
+        explicit, _ = R.build_chat_body({
+            "model": "sn-deepseek-v4-1-flash-1214",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "max",
+            "raccoon_thinking_level": "level_2",
+        }, config=cfg)
+        self.assertEqual(explicit.get("raccoon_thinking_level"), "level_2")
+        self.assertNotIn("reasoning_effort", explicit)
+
+    def test_raccoon_no_disable_and_level_4_mapping(self):
+        import wb_provider_catalog
+        cfg = R.save_config(self.accounts_dir, {"enabled": True})
+        # Known can_disable=false model must fall back to lowest non-off level (level_1).
+        for effort in ("off", "none"):
+            body, _ = R.build_chat_body({
+                "model": "sn-minimax-m4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": effort,
+            }, config=cfg)
+            self.assertEqual(body.get("raccoon_thinking_level"), "level_1")
+        glm_disabled, _ = R.build_chat_body({
+            "model": "sn-glm-5-4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "disabled"},
+        }, config=cfg)
+        self.assertEqual(glm_disabled.get("raccoon_thinking_level"), "level_1")
+
+        # Catalog metadata with rawLevels containing level_4 and level_5 maps high->level_4, max->level_5.
+        wb_provider_catalog.save_models(
+            os.path.join(self.accounts_dir, "raccoon"),
+            "rc-meta",
+            ["sn-minimax-m4"],
+            metadata={
+                "sn-minimax-m4": {
+                    "supportsReasoning": True,
+                    "reasoning": {
+                        "canDisableThinking": False,
+                        "supportedEfforts": ["low", "medium", "high", "max"],
+                        "rawLevels": ["level_1", "level_3", "level_4", "level_5"],
+                    },
+                }
+            },
+        )
+        b_high, _ = R.build_chat_body({
+            "model": "sn-minimax-m4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high",
+        }, config=cfg)
+        self.assertEqual(b_high.get("raccoon_thinking_level"), "level_4")
+        b_max, _ = R.build_chat_body({
+            "model": "sn-minimax-m4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "max",
+        }, config=cfg)
+        self.assertEqual(b_max.get("raccoon_thinking_level"), "level_5")
+        b_exp_off, _ = R.build_chat_body({
+            "model": "sn-minimax-m4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "raccoon_thinking_level": "off",
+        }, config=cfg)
+        self.assertEqual(b_exp_off.get("raccoon_thinking_level"), "level_1")
+
+    def test_raccoon_sampling_constraints_and_signals(self):
+        # Kimi-K3 sampling constraints only rewrite explicitly provided values.
+        body, _ = R.build_chat_body({
+            "model": "sn-kimi-k3-1-pro",
+            "messages": [{"role": "user", "content": "hi"}],
+            "top_p": 0.7,
+            "presence_penalty": 0.4,
+            "frequency_penalty": -0.3,
+        })
+        self.assertEqual(body.get("top_p"), 0.95)
+        self.assertEqual(body.get("presence_penalty"), 0)
+        self.assertEqual(body.get("frequency_penalty"), 0)
+        # Omitted parameters must not be injected.
+        minimal, _ = R.build_chat_body({
+            "model": "sn-kimi-k3-1-pro",
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertNotIn("top_p", minimal)
+        self.assertNotIn("presence_penalty", minimal)
+        self.assertNotIn("frequency_penalty", minimal)
+        # Other models are untouched.
+        other, _ = R.build_chat_body({
+            "model": "sn-glm-5-4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "top_p": 0.7,
+        })
+        self.assertEqual(other.get("top_p"), 0.7)
+
+        # New signal classification and daily grant handling.
+        self.assertTrue(R._quota_signal("code=1000007 insufficient balance"))
+        self.assertTrue(R._session_dead_signal("error code 200009"))
+        self.assertTrue(R._content_filter_signal("common_sensitive_words"))
+        self.assertTrue(R._content_filter_signal("code 1026 sensitive"))
+        self.assertEqual(R._classify_error(400, '{"code":"100041","message":"common_sensitive_words"}'), "content_blocked")
+        self.assertEqual(R._classify_stream_text('{"error":"sensitive_words_error"}'), "content_blocked")
+        today_ok, ever_ok = R._check_daily_grant([
+            {"biz_type": "daily_grant", "points": 0, "created_at": "2026-12-19T01:00:00"},
+        ])
+        self.assertFalse(today_ok)
+        self.assertFalse(ever_ok)
+        today_ok, ever_ok = R._check_daily_grant([
+            {"biz_type": "daily_grant", "points": 10, "created_at": R._beijing_today() + "T01:00:00", "grant_at": "2020-01-01"},
+        ])
+        self.assertTrue(today_ok)
+        self.assertTrue(ever_ok)
 
 
 if __name__ == "__main__":

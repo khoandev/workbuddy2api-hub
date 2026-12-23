@@ -504,7 +504,21 @@ class Reader(io.RawIOBase):
                 if not item:
                     raise OSError("missing ledger event")
                 end, raw = item
-                self.block = memoryview(raw)[-(end-self.pos):]
+                # id 是事件的结束字节偏移。正常情况下事件起点 end-len(raw)
+                # 正好等于上一次读到的 pos；但历史 JSONL 转换跳过坏行时会留下
+                # 字节空洞（metadata 里的 skipped_bytes，本库在 98148817→
+                # 98149467 之间空了 10 字节）。旧算法按 end-pos 从 raw 末尾截，
+                # 遇到空洞就少读一截，pos 永远追不上 end，读到最后抛
+                # "missing ledger event"，导致面板 usage 折叠反复失败、每轮
+                # 都从头重扫整本账本。这里按事件真实起点切片，空洞直接跳过。
+                start = end - len(raw)
+                skip = self.pos - start
+                if skip < 0:
+                    skip = 0
+                # 空洞（start > pos）或事件内部偏移都先把位置对齐到事件真实
+                # 起点，再按 raw 消费；否则 pos 会永远差着空洞那几个字节。
+                self.pos = start + skip
+                self.block = memoryview(raw)[skip:]
                 if not self.block:
                     raise OSError("invalid ledger offset")
             count = min(len(self.block), len(buffer)-n)
@@ -530,7 +544,7 @@ def _hybrid_entry(cx, request_id):
     if item is None:
         return idx, None, None
     name, raw = item
-    if name in ("hybrid_intent", "hybrid_unresolved", "hybrid_settled"):
+    if name in ("hybrid_intent", "hybrid_unresolved", "hybrid_settled", "go_usage_review"):
         data = json.loads(raw)
         if data["request_id"] == request_id:
             return idx, name, data
@@ -539,6 +553,37 @@ def _hybrid_entry(cx, request_id):
 
 def _hybrid_replay(data, digest):
     return "already_committed" if data["digest"] == digest else "conflict"
+
+
+def _valid_review_marker(data):
+    """Match Go reserve.go:89-98 invariants before promoting a row to go_usage_review."""
+    if not isinstance(data, dict):
+        return False
+    req_id = data.get("request_id")
+    epoch = data.get("epoch")
+    digest = data.get("digest", "")
+    ts_ms = data.get("ts_ms", 0)
+    if (not isinstance(req_id, str) or not req_id.strip()
+            or not isinstance(epoch, str) or not epoch.strip()
+            or digest not in ("", None)
+            or type(ts_ms) is not int or not (-2**63 <= ts_ms < 2**63)):
+        return False
+    res = data.get("reservation")
+    if not isinstance(res, dict):
+        return False
+    key = res.get("key")
+    tokens = res.get("tokens", 0)
+    credit = res.get("credit", 0)
+    if (not isinstance(key, str) or not key.strip()
+            or type(tokens) is not int or not (0 <= tokens < 2**63)
+            or type(credit) not in (int, float) or credit < 0):
+        return False
+    try:
+        if not math.isfinite(credit):
+            return False
+    except OverflowError:
+        return False
+    return True
 
 
 class Ledger:
@@ -589,6 +634,8 @@ class Ledger:
                                  check_same_thread=check_same_thread, factory=_LedgerConnection)
         try:
             cx.execute("PRAGMA trusted_schema=OFF")
+            cx.execute("PRAGMA temp_store=MEMORY")
+            cx.execute("PRAGMA cache_size=-16000")
             return cx
         except BaseException:
             cx.close()
@@ -639,17 +686,39 @@ class Ledger:
             failure = None
             try:
                 with self.connect(True) as cx:
-                    for item in batch:
-                        if len(batch) == 1:
-                            self._append(cx, item[0], item[1])
-                            continue
-                        cx.execute("SAVEPOINT usage_row")
-                        try:
-                            self._append(cx, item[0], item[1])
-                        except Exception as exc:
-                            cx.execute("ROLLBACK TO usage_row")
-                            item[3] = exc
-                        cx.execute("RELEASE usage_row")
+                    use_inline_batch = (
+                        len(batch) > 1
+                        and "_append" not in self.__dict__
+                        and getattr(self._append, "__func__", None) is Ledger._append
+                    )
+                    if use_inline_batch:
+                        state = _meta(cx)
+                        changed = False
+                        for item in batch:
+                            snap = dict(state)
+                            cx.execute("SAVEPOINT usage_row")
+                            try:
+                                _insert(cx, state, item[0], item[1])
+                                changed = True
+                            except Exception as exc:
+                                cx.execute("ROLLBACK TO usage_row")
+                                state = snap
+                                item[3] = exc
+                            cx.execute("RELEASE usage_row")
+                        if changed:
+                            _save(cx, state)
+                    else:
+                        for item in batch:
+                            if len(batch) == 1:
+                                self._append(cx, item[0], item[1])
+                                continue
+                            cx.execute("SAVEPOINT usage_row")
+                            try:
+                                self._append(cx, item[0], item[1])
+                            except Exception as exc:
+                                cx.execute("ROLLBACK TO usage_row")
+                                item[3] = exc
+                            cx.execute("RELEASE usage_row")
             except BaseException as exc:
                 # A commit error must reach every waiter. Never blindly replay.
                 failure = exc
@@ -807,6 +876,36 @@ class Ledger:
                 _write_one(cx, "UPDATE extra SET name='hybrid_unresolved',stamp=? WHERE id=?",
                            (time.time_ns(), idx))
 
+    def hybrid_review(self, request_id, epoch):
+        """Convert an intent into a non-blocking go_usage_review row (lightweight mode)."""
+        with self._hybrid_write() as cx:
+            idx, name, data = _hybrid_entry(cx, request_id)
+            if name == "hybrid_intent" and data["epoch"] == epoch:
+                if _valid_review_marker(data):
+                    _write_one(cx, "UPDATE extra SET name='go_usage_review',stamp=? WHERE id=?",
+                               (time.time_ns(), idx))
+                else:
+                    _write_one(cx, "DELETE FROM extra WHERE id=? AND name='hybrid_intent'", (idx,))
+
+    def reclassify_unresolved_to_review(self):
+        """Move historical hybrid_unresolved markers to non-blocking go_usage_review."""
+        with self._hybrid_write() as cx:
+            rows = cx.execute("SELECT id,data FROM extra WHERE name='hybrid_unresolved'").fetchall()
+            moved = 0
+            now = time.time_ns()
+            for idx, raw in rows:
+                try:
+                    data = json.loads(raw)
+                except Exception:
+                    data = None
+                if _valid_review_marker(data):
+                    _write_one(cx, "UPDATE extra SET name='go_usage_review',stamp=? WHERE id=? AND name='hybrid_unresolved'",
+                               (now, idx))
+                else:
+                    _write_one(cx, "DELETE FROM extra WHERE id=? AND name='hybrid_unresolved'", (idx,))
+                moved += 1
+            return moved
+
     @staticmethod
     def _quarantine(cx, *, only_epoch=None, keep_epoch=None):
         now = time.time_ns()
@@ -847,12 +946,12 @@ class Ledger:
     def clear_hybrid_unresolved(self):
         if self._hybrid_identity is not None:
             with self._hybrid_write() as cx:
-                cur = cx.execute("DELETE FROM extra WHERE name='hybrid_unresolved'")
+                cur = cx.execute("DELETE FROM extra WHERE name IN ('hybrid_unresolved','go_usage_review')")
                 return int(cur.rowcount or 0)
         with self._hybrid_lock:
             self._drop_hybrid_writer()
             with self.connect(True) as cx:
-                cur = cx.execute("DELETE FROM extra WHERE name='hybrid_unresolved'")
+                cur = cx.execute("DELETE FROM extra WHERE name IN ('hybrid_unresolved','go_usage_review')")
                 return int(cur.rowcount or 0)
 
     def hybrid_counts(self):

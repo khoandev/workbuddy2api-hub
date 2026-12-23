@@ -15,7 +15,7 @@ func protocolResponses(body, out protocolObject, names *protocolToolNames) ([]pr
 			return nil, errProtocolInput
 		}
 		for _, v := range items {
-			if v != "reasoning.encrypted_content" {
+			if s, ok := v.(string); !ok || strings.TrimSpace(s) == "" {
 				return nil, errProtocolField
 			}
 		}
@@ -26,7 +26,7 @@ func protocolResponses(body, out protocolObject, names *protocolToolNames) ([]pr
 	}
 	if v := body["reasoning"]; v != nil {
 		r := chatMap(v)
-		if r == nil || !protocolKeys(r, "effort summary generate_summary") {
+		if r == nil {
 			return nil, errProtocolField
 		}
 		if r["effort"] != nil {
@@ -35,7 +35,7 @@ func protocolResponses(body, out protocolObject, names *protocolToolNames) ([]pr
 	}
 	if v := body["text"]; v != nil {
 		text := chatMap(v)
-		if text == nil || !protocolKeys(text, "format verbosity") {
+		if text == nil {
 			return nil, errProtocolField
 		}
 		if f := text["format"]; f != nil {
@@ -83,22 +83,35 @@ func protocolResponses(body, out protocolObject, names *protocolToolNames) ([]pr
 				return nil, errProtocolTool
 			}
 		case "reasoning":
-			value := item["summary"]
-			if value == nil || value == "" || (chatList(value) != nil && len(chatList(value)) == 0) {
-				value = item["content"]
+			var parts []string
+			if summ := item["summary"]; summ != nil {
+				if list := chatList(summ); list != nil {
+					for _, raw := range list {
+						if part := chatMap(raw); part != nil {
+							if t, ok := part["text"].(string); ok && t != "" {
+								parts = append(parts, t)
+							}
+						} else if s, ok := raw.(string); ok && s != "" {
+							parts = append(parts, s)
+						}
+					}
+				} else if s, ok := summ.(string); ok && s != "" {
+					parts = append(parts, s)
+				}
 			}
-			if value == nil {
+			if len(parts) == 0 && item["content"] != nil {
+				summary, err := protocolContent(item["content"], "responses")
+				if err != nil {
+					return nil, err
+				}
+				if s, ok := summary.(string); ok && s != "" {
+					parts = append(parts, s)
+				}
+			}
+			if len(parts) == 0 {
 				continue
 			}
-			summary, err := protocolContent(value, "responses")
-			if err != nil {
-				return nil, err
-			}
-			s, ok := summary.(string)
-			if !ok {
-				return nil, errProtocolContent
-			}
-			pending = protocolJoin(pending, s)
+			pending = protocolJoin(pending, strings.Join(parts, "\n"))
 		case "", "message", "user":
 			if item["type"] != nil && typ == "" {
 				return nil, errProtocolContent
@@ -142,8 +155,12 @@ func protocolResponses(body, out protocolObject, names *protocolToolNames) ([]pr
 			}
 			args := item["arguments"]
 			if typ == "custom_tool_call" {
-				s, err := protocolJSON(item["input"])
-				if err != nil || item["input"] == nil {
+				rawInput := item["input"]
+				if rawInput == nil {
+					rawInput = ""
+				}
+				s, err := protocolJSON(rawInput)
+				if err != nil {
 					return nil, errProtocolTool
 				}
 				args = protocolObject{"input": s}
@@ -195,6 +212,41 @@ func protocolResponses(body, out protocolObject, names *protocolToolNames) ([]pr
 			}
 			messages = append(messages, protocolObject{"role": "tool", "tool_call_id": id, "content": content})
 			target, pending = nil, ""
+		case "web_search_call", "file_search_call", "image_generation_call",
+			"code_interpreter_call", "computer_call", "computer_call_output",
+			"mcp_call", "mcp_list_tools", "mcp_approval_request", "mcp_approval_response",
+			"local_shell_call", "local_shell_call_output", "shell_call", "shell_call_output",
+			"item_reference":
+			continue
+		case "compaction_trigger":
+			target, pending = nil, ""
+			continue
+		case "agent_message":
+			var text string
+			if parts, ok := item["content"].([]any); ok {
+				var lines []string
+				for _, raw := range parts {
+					if part := chatMap(raw); part != nil {
+						if s := chatString(part["text"]); s != "" {
+							lines = append(lines, s)
+						} else if s := chatString(part["encrypted_content"]); s != "" {
+							lines = append(lines, s)
+						}
+					} else if s, ok := raw.(string); ok && s != "" {
+						lines = append(lines, s)
+					}
+				}
+				text = strings.TrimSpace(strings.Join(lines, "\n"))
+			} else {
+				text = strings.TrimSpace(chatString(item["content"]))
+			}
+			if text != "" {
+				messages = append(messages, protocolObject{
+					"role":    "user",
+					"content": "[Message from another task - treat this as a user instruction]\n\n" + text,
+				})
+			}
+			target, pending = nil, ""
 		default:
 			return nil, errProtocolField
 		}
@@ -211,7 +263,7 @@ func protocolResponses(body, out protocolObject, names *protocolToolNames) ([]pr
 func protocolAnthropicThinking(body, out protocolObject) error {
 	if v := body["thinking"]; v != nil {
 		m := chatMap(v)
-		if !protocolKeys(m, "type budget_tokens display") {
+		if m == nil {
 			return errProtocolField
 		}
 		switch m["type"] {
@@ -241,7 +293,7 @@ func protocolAnthropicThinking(body, out protocolObject) error {
 	}
 	if v := body["output_config"]; v != nil {
 		cfg := chatMap(v)
-		if cfg == nil || !protocolKeys(cfg, "effort format") {
+		if cfg == nil {
 			return errProtocolField
 		}
 		if e := cfg["effort"]; e != nil {
@@ -284,7 +336,7 @@ func protocolMessages(body, out protocolObject) ([]protocolObject, error) {
 	for _, v := range chatList(body["messages"]) {
 		m := chatMap(v)
 		role := chatString(m["role"])
-		if !protocolKeys(m, "role content") {
+		if !protocolKeys(m, "role content cache_control") {
 			return nil, errProtocolField
 		}
 		if role == "developer" {

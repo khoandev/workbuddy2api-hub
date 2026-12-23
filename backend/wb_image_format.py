@@ -24,6 +24,18 @@ POLICIES = ("off", "png", "jpeg", "auto")
 DEFAULT_POLICY = "auto"
 POLICY_ENV = "IMAGE_FORMAT_POLICY"
 
+
+def _creation_flags():
+    """CREATE_NO_WINDOW on Windows so convert/ffmpeg never flash a console.
+
+    pythonw（看门狗拉起的网关）没有控制台，控制台子进程会新建可见窗口——
+    实测 capture_output 管道接走 stdio 也挡不住，必须显式加此标志。
+    有控制台时也无害：stdio 走管道，行为与原来逐字节一致。
+    """
+    if os.name != "nt":
+        return 0
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
 #: Formats the providers already accept; leave untouched.
 NATIVE_FORMATS = ("png", "jpeg", "gif", "webp")
 #: Formats we convert when policy != off.
@@ -217,7 +229,9 @@ def _identify(path):
     last = "identify failed"
     for cmd in attempts:
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=CONVERT_TIMEOUT)
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=CONVERT_TIMEOUT,
+                                  creationflags=_creation_flags())
         except Exception as exc:
             last = str(exc)[:160]
             continue
@@ -266,7 +280,8 @@ def _converter_available():
         cvt = shutil.which("convert")
         if cvt:
             try:
-                proc = subprocess.run([cvt, "-version"], capture_output=True, timeout=5)
+                proc = subprocess.run([cvt, "-version"], capture_output=True,
+                                      timeout=5, creationflags=_creation_flags())
                 blob = (proc.stdout or b"") + (proc.stderr or b"")
                 if b"ImageMagick" in blob:
                     chosen = "convert"
@@ -297,14 +312,17 @@ def _convert(data, src, dst, info):
                 cmd += ["-background", JPEG_BACKGROUND, "-alpha", "remove", "-alpha", "off",
                         "-quality", str(JPEG_QUALITY)]
             cmd.append(dst_path)
-            proc = subprocess.run(cmd, capture_output=True, timeout=CONVERT_TIMEOUT)
+            proc = subprocess.run(cmd, capture_output=True,
+                                  timeout=CONVERT_TIMEOUT,
+                                  creationflags=_creation_flags())
             if proc.returncode != 0:
                 raise RuntimeError((proc.stderr or b"convert failed").decode("utf-8", "replace").strip()[:160])
         elif conv == "ffmpeg":
             codec = "png" if dst == "png" else "mjpeg"
             proc = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", src_path,
                                    "-frames:v", "1", "-c:v", codec, dst_path],
-                                  capture_output=True, timeout=CONVERT_TIMEOUT)
+                                  capture_output=True, timeout=CONVERT_TIMEOUT,
+                                  creationflags=_creation_flags())
             if proc.returncode != 0:
                 raise RuntimeError((proc.stderr or b"ffmpeg failed").decode("utf-8", "replace").strip()[:160])
         else:
@@ -362,20 +380,22 @@ def convert_bytes(data, declared_mime="", policy_name=None, accounts_dir=None):
 
 def normalize_data_url(url, policy_name=None, accounts_dir=None):
     """Convert a data:image/...;base64 URL; return (url, info or None)."""
-    if not isinstance(url, str) or not url.lower().startswith("data:image/"):
+    if not isinstance(url, str) or not url[:16].lower().startswith("data:image/"):
         return url, None
-    head, sep, payload = url.partition(",")
-    if not sep or "base64" not in head.lower():
+    comma = url.find(",", 0, 512)
+    if comma < 0:
+        return url, None
+    head = url[:comma]
+    if "base64" not in head.lower():
         return url, None
     mime = head[5:].split(";")[0].strip().lower()
     src = sniff_format(b"", mime)
-    if not src:
+    if not src or src in NATIVE_FORMATS:
         return url, None
+    payload = url[comma + 1:]
     try:
         raw = base64.b64decode(payload, validate=False)
     except Exception:
-        return url, None
-    if src in NATIVE_FORMATS:
         return url, None
     data, out_mime, src_fmt, dst = convert_bytes(raw, mime, policy_name, accounts_dir)
     return "data:%s;base64,%s" % (out_mime, base64.b64encode(data).decode("ascii")), {

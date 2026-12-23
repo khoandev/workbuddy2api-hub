@@ -7,6 +7,7 @@ import socket
 import time
 import wb_image_format
 import wb_settings
+import zlib
 
 
 def initialize(runtime):
@@ -87,6 +88,7 @@ class HttpTransport:
         except ValueError:
             return False
         self.client_address = (peer, 0)
+        self._hybrid_verified = True
         for name in list(self.headers):
             if name.lower().startswith("x-wb-internal-") or name.lower() in (
                     "x-wb-client-ip", "x-real-ip", "x-forwarded-for", "forwarded"):
@@ -100,6 +102,7 @@ class HttpTransport:
         # it inherited the realm binding of whatever API key used the connection
         # before it - sending that request to the wrong upstream exit.
         self.key_entry = None
+        self._hybrid_verified = False
         # 校验符同理：留着上一轮的 tag，下一次 _json() 就会把别的请求的 ETag
         # 发出去（keep-alive 上同一个 Handler 实例服务一整条连接）。
         self._json_etag = None
@@ -323,7 +326,8 @@ class HttpTransport:
                     if entry is not None:
                         app._JSON_ETAG_BYTES_CACHE.move_to_end(cache_key)
                 if entry is None:
-                    raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                    out_data = app._redact_account_names(data) if _redacted else data
+                    raw = json.dumps(out_data, ensure_ascii=False).encode("utf-8")
                     entry = {"raw": raw, "gz": None}
                     with app._JSON_ETAG_BYTES_LOCK:
                         app._JSON_ETAG_BYTES_CACHE[cache_key] = entry
@@ -332,7 +336,8 @@ class HttpTransport:
                             app._JSON_ETAG_BYTES_CACHE.popitem(last=False)
                 return self._send_json_bytes(
                     code, entry["raw"], gz_bytes=entry.get("gz"), cache_entry=entry)
-            return self._json(code, data)
+            out_data = app._redact_account_names(data) if _redacted else data
+            return self._json(code, out_data)
         finally:
             # 无论 _json() 是否抛异常，都不能把这次请求的 tag 留给下一次。
             self._json_etag = None
@@ -346,11 +351,9 @@ class HttpTransport:
         return self._json(code, app._redact_account_names(obj))
 
     def _json_cached_panel(self, code, data_fn, etag_fn):
-        # 脱敏只发生在 data_fn 的返回值上；ETag 由 (kind, key, built_at) 决定、
-        # 与响应体无关，所以掩码不会造成「缓存体与校验符对不上」。
-        return self._json_cached(code,
-                                 lambda: app._redact_account_names(data_fn()),
-                                 etag_fn, _redacted=True)
+        # 脱敏推迟到 304 与 _JSON_ETAG_BYTES_CACHE 未命中后再执行；ETag 由
+        # (kind, key, built_at) 决定、与响应体无关，且 cache_key 含 _redacted。
+        return self._json_cached(code, data_fn, etag_fn, _redacted=True)
 
     def _discard_body(self):
         """Drain the request body so the connection stays in sync.
@@ -742,22 +745,60 @@ class HttpTransport:
         self._body_consumed = True
         return b"".join(chunks)
 
+    def _decode_gzip_bounded(raw_bytes, max_bytes):
+        if not raw_bytes:
+            return b""
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        chunks = []
+        total = 0
+        view = memoryview(raw_bytes)
+        for pos in range(0, len(raw_bytes), 65536):
+            pending = view[pos:pos + 65536]
+            while pending:
+                limit = max_bytes - total + 1
+                block = dec.decompress(pending, limit)
+                if block:
+                    total += len(block)
+                    if total > max_bytes:
+                        raise app.BodyTooLarge(total)
+                    chunks.append(block)
+                pending = dec.unconsumed_tail
+        while True:
+            limit = max_bytes - total + 1
+            tail = dec.flush(limit)
+            if not tail:
+                break
+            total += len(tail)
+            if total > max_bytes:
+                raise app.BodyTooLarge(total)
+            chunks.append(tail)
+        if not dec.eof:
+            raise app.BadJSON()
+        return b"".join(chunks)
+
     def _read_payload(self, max_bytes=MAX_PAYLOAD_BYTES, allow_list=False):
         """Parse the request body into a dict (or a list when allow_list).
         Raises BodyTooLarge / BadJSON so every caller handles both cases the
         same way instead of each remembering to check for None.
         """
-        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+        headers = getattr(self, "headers", None)
+        transfer_encoding = ((headers.get("Transfer-Encoding") if headers else "") or "").lower()
+        content_encoding = ((headers.get("Content-Encoding") if headers else "") or "").lower()
+        is_gzip = "gzip" in content_encoding
         try:
             if "chunked" in transfer_encoding:
                 raw_bytes = self._read_chunked_body(max_bytes=max_bytes)
-                data = json.loads(raw_bytes.decode("utf-8", "replace") or "{}")
+                if is_gzip:
+                    raw_bytes = HttpTransport._decode_gzip_bounded(raw_bytes, max_bytes)
+                data = json.loads(raw_bytes or b"{}") if is_gzip else json.loads(
+                    raw_bytes.decode("utf-8", "replace") or "{}")
+                del raw_bytes
                 if isinstance(data, dict):
                     return data
                 if allow_list and isinstance(data, list):
                     return data
                 return {}
-            length = int(self.headers.get("Content-Length") or 0)
+            length = int((headers.get("Content-Length") if headers else None) or 0)
         except (app.BodyTooLarge, app.BadJSON):
             raise
         except Exception:
@@ -775,8 +816,12 @@ class HttpTransport:
             self._body_consumed = True
             if length and len(raw_bytes) != length:
                 raise app.BadJSON()
-            raw = raw_bytes.decode("utf-8")
-            data = json.loads(raw or "{}")
+            if is_gzip and length:
+                raw_bytes = HttpTransport._decode_gzip_bounded(raw_bytes, max_bytes)
+            data = json.loads(raw_bytes or b"{}")
+            del raw_bytes
+        except (app.BodyTooLarge, app.BadJSON):
+            raise
         except Exception:
             raise app.BadJSON()
         if isinstance(data, dict):

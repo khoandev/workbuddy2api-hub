@@ -295,6 +295,8 @@ def _get_archive_rollup(segment, stop, progress=None):
         if app._archive_rollup_valid(cached, context, pricing):
             return cached["states"]
         snap, analytics, series = app._archive_rollup_states(pricing)
+        started = time.monotonic()
+        chunks = 0
 
         def fold(row):
             app._fold_snapshot_state(row, snap, None, pricing[0], pricing)
@@ -303,14 +305,17 @@ def _get_archive_rollup(segment, stop, progress=None):
 
         end, offset = start + size, start
         while offset < end and not stop.is_set():
+            chunk_t0 = time.monotonic()
             cap = wb_usage_io.scan_boundary(app.USAGE_LOG, offset, end, app._BOARD_SCAN_BYTES)
             advanced, error = app._read_usage_rows(offset, fold, cap)
             if error is not None or advanced <= offset:
                 return None
             offset = advanced
+            chunks += 1
             if progress is not None:
                 progress(offset)
-            stop.wait(.005)
+            chunk_dt = time.monotonic() - chunk_t0
+            stop.wait(min(0.05, max(0.005, chunk_dt * 0.5)))
         if offset != end or context != app._archive_rollup_context(plain):
             return None
         for state in (snap, analytics):
@@ -324,6 +329,11 @@ def _get_archive_rollup(segment, stop, progress=None):
             wb_usage_io.write_rollup(plain, value)
         except (OSError, ValueError) as exc:
             app.log("usage archive rollup write failed: %s" % exc, level="WARN", tag="usage")
+        elapsed = time.monotonic() - started
+        if elapsed >= 0.5:
+            app.log("usage archive rollup rebuilt %s (%d KB, %d chunks, %.2fs)" % (
+                os.path.basename(plain), max(1, size // 1024), chunks, elapsed),
+                level="INFO", tag="usage")
         return value["states"]
 
 
@@ -666,7 +676,9 @@ def _invalidate_usage_after_prune():
                               "pruned_stamp": None, "pruned_loaded": False})
     with app._daily_usage_lock:
         app._daily_usage.update({"day": None, "totals": None, "credits": None,
-                             "models": None, "keytokens": None, "offset": 0,
+                             "models": None, "keytokens": None,
+                             "requests": None, "ok_tokens": None, "cached": None,
+                             "offset": 0,
                              "key": None, "tail": None, "pruned_stamp": None,
                              "pruned_loaded": False, "at": 0.0})
     with app._model_credit_trend_lock:

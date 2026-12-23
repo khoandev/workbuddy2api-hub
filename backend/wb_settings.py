@@ -382,7 +382,7 @@ class SettingsCorrupt(RuntimeError):
     pass
 
 
-_load_cache = {"key": None, "value": {}}
+_load_cache = {"key": None, "value": {}, "derived": {}}
 _load_errors = {}
 
 
@@ -471,8 +471,30 @@ def load(accounts_dir):
             _load_errors.pop(path, None)
         else:
             _record_corrupt_load(path, key, err_msg)
-        _load_cache.update({"key": key, "value": data})
+        _load_cache.update({"key": key, "value": data, "derived": {}})
     return dict(data)
+
+
+_ORIG_LOAD = load
+
+
+def _cached_derived(accounts_dir, name, compute):
+    """Compute and memoize a read-only derived view tied to settings.json stat key."""
+    if load is not _ORIG_LOAD:
+        return compute(load(accounts_dir))
+    path = settings_path(accounts_dir)
+    key = _stat_key(path)
+    with _lock:
+        if _load_cache["key"] == key:
+            derived = _load_cache.get("derived")
+            if derived is not None and name in derived:
+                return derived[name]
+    data = load(accounts_dir)
+    value = compute(data)
+    with _lock:
+        if _load_cache["key"] == key:
+            _load_cache.setdefault("derived", {})[name] = value
+    return value
 
 
 def save(accounts_dir, data):
@@ -498,6 +520,7 @@ def save(accounts_dir, data):
         # 写完主动失效：不依赖文件系统 mtime 的精度（FAT 只有 2s），保证同尺寸
         # 改写的下一个 load() 一定重新读盘。
         _load_cache["key"] = None
+        _load_cache["derived"] = {}
         _load_errors.pop(path, None)
         return path
 
@@ -832,6 +855,56 @@ def _unique_key_id(candidate, used):
             return alt
 
 
+def _api_keys_cached(accounts_dir, include_deleted=False):
+    def _compute(data):
+        stored = data.get("api_keys")
+        if isinstance(stored, list):
+            out = []
+            seen = set()
+            seen_ids = set()
+            for raw in stored:
+                entry = _clean_key_entry(raw)
+                if entry is None:
+                    continue
+                if entry["key"]:
+                    if entry["key"] in seen:
+                        continue
+                    seen.add(entry["key"])
+                entry["id"] = _unique_key_id(entry["id"], seen_ids)
+                seen_ids.add(entry["id"])
+                out.append(entry)
+            return tuple(out)
+        if data.get("api_key_set"):
+            legacy = str(data.get("api_key") or "").strip()
+            if legacy:
+                return ({
+                    "id": "legacy",
+                    "name": "默认（跟随面板切换）",
+                    "key": legacy,
+                    "realm": "",
+                    "models": [],
+                    "enabled": True,
+                    "created_at": "",
+                    "deleted_at": "",
+                },)
+        return ()
+
+    all_keys = _cached_derived(accounts_dir, "api_keys_all", _compute)
+    if include_deleted:
+        return all_keys
+    return tuple(e for e in all_keys if not e.get("deleted_at"))
+
+
+def _copy_key_entry(entry):
+    """Copy a cached key dict including mutable list fields (models/accounts)."""
+    out = dict(entry)
+    if isinstance(out.get("models"), list):
+        out["models"] = list(out["models"])
+    if isinstance(out.get("accounts"), list):
+        out["accounts"] = list(out["accounts"])
+    return out
+
+
 def api_keys(accounts_dir, include_deleted=False):
     """Every configured key, newest shape first.
 
@@ -846,43 +919,7 @@ def api_keys(accounts_dir, include_deleted=False):
     with include_deleted) because the usage log names a key by id, and an id
     with no name is not a table anyone can read.
     """
-    data = load(accounts_dir)
-    stored = data.get("api_keys")
-    if isinstance(stored, list):
-        out = []
-        seen = set()
-        seen_ids = set()
-        for raw in stored:
-            entry = _clean_key_entry(raw)
-            if entry is None:
-                continue
-            # Deduplicate on the secret, and only when there is one: every
-            # deleted entry has an empty key, and those are distinct rows.
-            if entry["key"]:
-                if entry["key"] in seen:
-                    continue
-                seen.add(entry["key"])
-            entry["id"] = _unique_key_id(entry["id"], seen_ids)
-            seen_ids.add(entry["id"])
-            out.append(entry)
-        if not include_deleted:
-            out = [e for e in out if not e.get("deleted_at")]
-        return out
-
-    if data.get("api_key_set"):
-        legacy = str(data.get("api_key") or "").strip()
-        if legacy:
-            return [{
-                "id": "legacy",
-                "name": "默认（跟随面板切换）",
-                "key": legacy,
-                "realm": "",
-                "models": [],
-                "enabled": True,
-                "created_at": "",
-                "deleted_at": "",
-            }]
-    return []
+    return [_copy_key_entry(e) for e in _api_keys_cached(accounts_dir, include_deleted=include_deleted)]
 
 
 def _retired_key_entry(old):
@@ -986,12 +1023,12 @@ def match_api_key(accounts_dir, supplied, extra_keys=()):
     supplied = (supplied or "").strip()
     if not supplied:
         return None
-    for entry in api_keys(accounts_dir):
+    for entry in _api_keys_cached(accounts_dir):
         # A deleted entry is already stored with enabled=False; the explicit
         # check keeps a hand-edited settings file from reviving one.
         if entry["enabled"] and not entry.get("deleted_at") \
                 and hmac.compare_digest(supplied, entry["key"]):
-            out = dict(entry)
+            out = _copy_key_entry(entry)
             out["source"] = "panel"
             return out
     for candidate in extra_keys:
@@ -1423,6 +1460,94 @@ def set_realtime_credit_deduct(accounts_dir, value):
         data[REALTIME_CREDIT_DEDUCT_KEY] = enabled
         save(accounts_dir, data)
     return enabled
+
+
+EXPIRING_TODAY_FIRST_KEY = "expiring_today_first"
+
+
+def expiring_today_first(accounts_dir):
+    """Hard-drain credits expiring before local midnight ahead of sticky/reserve."""
+    with _lock:
+        return load(accounts_dir).get(EXPIRING_TODAY_FIRST_KEY) is True
+
+
+def set_expiring_today_first(accounts_dir, value):
+    enabled = value is True
+    with _lock:
+        data = load(accounts_dir)
+        data[EXPIRING_TODAY_FIRST_KEY] = enabled
+        save(accounts_dir, data)
+    return enabled
+
+
+PROMPT_REDACT_KEY = "prompt_redact"
+PROMPT_REDACT_DEFAULT = {"enabled": False, "words": [], "allow": []}
+PROMPT_REDACT_MAX_ITEMS = 200
+PROMPT_REDACT_MAX_WORD_LEN = 256
+
+
+def _clean_redact_list(raw, min_len=2):
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = raw.splitlines()
+    elif isinstance(raw, (list, tuple)):
+        items = raw
+    else:
+        raise ValueError("redact list must be an array of strings")
+    out = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError("redact list entries must be strings")
+        s = item.strip()
+        if len(s) < min_len or len(s) > PROMPT_REDACT_MAX_WORD_LEN:
+            continue
+        if s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+        if len(out) >= PROMPT_REDACT_MAX_ITEMS:
+            break
+    return out
+
+
+def normalize_prompt_redact(raw):
+    if not isinstance(raw, dict):
+        return {"enabled": False, "words": [], "allow": []}
+    enabled = raw.get("enabled") is True
+    try:
+        words = _clean_redact_list(raw.get("words"), min_len=2)
+    except ValueError:
+        words = []
+    try:
+        allow = _clean_redact_list(raw.get("allow"), min_len=1)
+    except ValueError:
+        allow = []
+    return {"enabled": enabled, "words": words, "allow": allow}
+
+
+def prompt_redact(accounts_dir):
+    with _lock:
+        raw = load(accounts_dir).get(PROMPT_REDACT_KEY)
+    return normalize_prompt_redact(raw)
+
+
+def set_prompt_redact(accounts_dir, raw):
+    if not isinstance(raw, dict):
+        raise ValueError("prompt_redact must be an object")
+    if "enabled" in raw and not isinstance(raw["enabled"], bool):
+        raise ValueError("prompt_redact.enabled must be true or false")
+    cfg = {
+        "enabled": raw.get("enabled") is True,
+        "words": _clean_redact_list(raw.get("words"), min_len=2),
+        "allow": _clean_redact_list(raw.get("allow"), min_len=1),
+    }
+    with _lock:
+        data = load(accounts_dir)
+        data[PROMPT_REDACT_KEY] = cfg
+        save(accounts_dir, data)
+    return cfg
 
 
 def set_credits_refresh_hours(accounts_dir, value):
@@ -3238,15 +3363,16 @@ def set_auto_switch_products(accounts_dir, products):
 #: sends; true/false override it for every identity (issue #516).
 IDENTITY_KEY = "identity"
 IDENTITY_PRIVATE_DATA_VALUES = ("auto", "true", "false")
+IDENTITY_PRIVATE_DATA_DEFAULT = "true"
 
 
 def identity_private_data(accounts_dir):
     """The configured X-Private-Data override: auto, true or false."""
     raw = load(accounts_dir).get(IDENTITY_KEY)
     if not isinstance(raw, dict):
-        return "auto"
-    value = str(raw.get("private_data") or "auto").strip().lower()
-    return value if value in IDENTITY_PRIVATE_DATA_VALUES else "auto"
+        return IDENTITY_PRIVATE_DATA_DEFAULT
+    value = str(raw.get("private_data") or IDENTITY_PRIVATE_DATA_DEFAULT).strip().lower()
+    return value if value in IDENTITY_PRIVATE_DATA_VALUES else IDENTITY_PRIVATE_DATA_DEFAULT
 
 
 IDENTITY_VERSION_KEYS = (
@@ -3300,7 +3426,7 @@ def identity_config(accounts_dir):
 
 def set_identity_private_data(accounts_dir, value):
     """Persist the X-Private-Data override. Returns the normalized value."""
-    value = str(value or "auto").strip().lower()
+    value = str(value or IDENTITY_PRIVATE_DATA_DEFAULT).strip().lower()
     if value not in IDENTITY_PRIVATE_DATA_VALUES:
         raise ValueError("identity.private_data must be auto, true or false")
     with _lock:
@@ -3618,28 +3744,17 @@ def set_log_db_max_bytes(accounts_dir, value):
 
 
 def daily_activity_enabled(accounts_dir):
-    """Whether the scheduler runs the intl daily activity at all (master switch).
-
-    On unless the operator turns it off: an install that never touched the
-    setting keeps the scheduled daily activity exactly as before. Writing
-    ``false`` stops it (like ``daily_chat_web``, any stored value other than
-    unset / ``true`` reads as off; the panel and API only ever write booleans):
-    the scheduled slots, the forced "check now" cycle and the startup catch-up
-    all skip it, while the manual per-account / batch buttons in the panel
-    still work, because those are explicit operator actions.
-    """
-    value = load(accounts_dir).get("daily_activity")
-    return True if value is None else value is True
+    """Retired: WorkBuddy International replaced daily activity rewards with Check In for Credits."""
+    return False
 
 
 def set_daily_activity_enabled(accounts_dir, enabled):
-    """Persist the daily-activity master switch. Returns the stored boolean."""
-    enabled = bool(enabled)
+    """Persist False for the retired daily-activity switch and return False."""
     with _lock:
         data = load(accounts_dir)
-        data["daily_activity"] = enabled
+        data["daily_activity"] = False
         save(accounts_dir, data)
-    return enabled
+    return False
 
 
 def intl_checkin_enabled(accounts_dir):
@@ -4934,30 +5049,33 @@ def parse_ip_blacklist(entries):
 
 def ip_blacklist(accounts_dir):
     """Return canonical persisted inbound IP/CIDR blacklist (fail-safe [] on corrupt data)."""
-    raw = load(accounts_dir).get(IP_BLACKLIST_KEY)
-    if not isinstance(raw, list):
-        return []
-    out = []
-    seen = set()
-    for item in raw:
-        if not isinstance(item, str):
-            continue
-        text = item.strip()
-        if not text:
-            continue
-        try:
-            if "/" in text:
-                canonical = str(ipaddress.ip_network(text, strict=False))
-            else:
-                canonical = str(ipaddress.ip_address(text))
-        except ValueError:
-            continue
-        if canonical not in seen:
-            seen.add(canonical)
-            out.append(canonical)
-        if len(out) >= MAX_IP_BLACKLIST_ENTRIES:
-            break
-    return out
+    def _compute(data):
+        raw = data.get(IP_BLACKLIST_KEY)
+        if not isinstance(raw, list):
+            return ()
+        out = []
+        seen = set()
+        for item in raw:
+            if not isinstance(item, str):
+                continue
+            text = item.strip()
+            if not text:
+                continue
+            try:
+                if "/" in text:
+                    canonical = str(ipaddress.ip_network(text, strict=False))
+                else:
+                    canonical = str(ipaddress.ip_address(text))
+            except ValueError:
+                continue
+            if canonical not in seen:
+                seen.add(canonical)
+                out.append(canonical)
+            if len(out) >= MAX_IP_BLACKLIST_ENTRIES:
+                break
+        return tuple(out)
+
+    return list(_cached_derived(accounts_dir, "ip_blacklist", _compute))
 
 
 def set_ip_blacklist(accounts_dir, entries):

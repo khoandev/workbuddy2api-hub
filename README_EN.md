@@ -3,7 +3,11 @@
 [简体中文](README.md) | **English**
 
 > [!IMPORTANT]
+> **Project Note**: This repository is the official continuation actively developed and maintained by the original author of `ardeyouxipianyi/workbuddy2api-hub`.
+>
 > **Official Telegram Group**: [https://t.me/wb2apihub](https://t.me/wb2apihub)
+>
+> **Sponsorship**: Sponsorships to support ongoing development are warmly welcome — contact [ardeyouxipianyi@gmail.com](mailto:ardeyouxipianyi@gmail.com) or reach out via the official Telegram group [https://t.me/wb2apihub](https://t.me/wb2apihub).
 >
 > **Credential Security**: This gateway runs locally and only reads credentials you import from your local account directory (`data/accounts/` in source checkouts or `accounts/` in portable/Docker packages). It contains no third-party upload or hidden collection logic. If your instance was ever exposed to the public internet, shut down public access immediately and revoke all OAuth/device authorizations upstream.
 
@@ -11,19 +15,36 @@
 > **Risk Notice**: Since 2026-10-23, upstream has significantly tightened detection and blocking of unofficial clients. This project is strictly for protocol research and personal use. Prefer the official client, do not use your primary account, and do not share or resell access; all rate-limit or ban risks rest with the user.
 
 <p align="center">
-  <a href="https://github.com/niyouqianma/workbuddy2api-hub/releases"><img src="https://img.shields.io/badge/Release-v2.7.7-2496ED?style=flat-square" alt="Version 2.7.7"></a>
+  <a href="https://github.com/niyouqianma/workbuddy2api-hub/releases"><img src="https://img.shields.io/badge/Release-v2.8.5-2496ED?style=flat-square" alt="Version 2.8.5"></a>
   <img src="https://img.shields.io/badge/Python-3.9+-blue.svg?style=flat-square" alt="Python">
   <img src="https://img.shields.io/badge/API-OpenAI_Compatible-412991?style=flat-square" alt="OpenAI API">
   <img src="https://img.shields.io/badge/Dual_Engine-Python_&_Go-0DBD8B?style=flat-square" alt="Dual Engine">
   <img src="https://img.shields.io/badge/License-MIT-green.svg?style=flat-square" alt="License">
 </p>
 
+## Partners
+
+<a href="https://www.ipwo.net/?ref=githubworkbuddy2apihub"><img width="5120" height="601" alt="IPWO Residential Proxies" src="https://github.com/user-attachments/assets/e74e1c0a-d60f-46df-ae2f-84cbfb796db2" /></a>
+
+IPWO dynamic residential proxies with free trial; static residential proxies starting at ¥9.9/month per IP, covering clean proxy resources across 195+ regions.
+Supports HTTP(S) and SOCKS5 protocols, country & city-level targeting, and flexible session settings for AI API gateways, multi-account management, and cross-region network access. Promo code: `0204`
+
+Sign up: https://www.ipwo.net/?ref=githubworkbuddy2apihub
+
+---
+
+<a href="https://proxylane.dev/go/wb2api-gh"><img width="2560" height="320" alt="ProxyLane Proxies" src="https://github.com/niyouqianma/workbuddy2api-hub/releases/download/v2.8.0/proxylane_workbuddy2api_2560x320.png" /></a>
+
+ProxyLane: native static ISP and residential proxies, HTTP and SOCKS5, one fixed IP per account proxy slot. 98.7% of residential IPs rated low risk by Scamalytics. Code `WB2API30` gives 30% off your first purchase on static ISP, residential and mobile proxies.
+
+Sign up: https://proxylane.dev/go/wb2api-gh
+
 ## Key Features
 
 - **4 Native Exits & Multi-Protocol API**: Unifies WorkBuddy (International & China), Huawei Cloud CodeArts, and SenseTime Raccoon behind standard OpenAI Chat / Responses (plus optional Anthropic Messages) endpoints for Codex, Claude Code, NextChat, and more.
 - **Ready-to-Run & Multi-Platform**: Supports Windows portable builds, one-line Docker / NAS (Synology / fnOS / UGREEN) installs, and source runs, with switchable Python and Go engines built in.
 - **Multi-Account Pool & Egress Isolation**: Browser OAuth import, per-account HTTP/SOCKS5 proxy slots, device fingerprint isolation, quota rotation, and automatic failover.
-- **Automated Perks & Check-ins**: Built-in CN growth tasks and campaigns, Intl daily activity and check-in, and CodeArts auto check-in; tasks requiring real human action are reminded rather than faked.
+- **Automated Perks & Check-ins**: Built-in CN growth tasks and campaigns, Intl daily check-in, and CodeArts auto check-in; tasks requiring real human action are reminded rather than faked.
 - **Web Dashboard & Key Guardrails**: Live request/usage analytics, scoped API keys (exit/model/account allowlists), and quota/concurrency limits.
 - **One-Click Workspace Launch**: On Windows, `start-workbuddy-all.bat` probes with `--probe-only` first and starts the gateway only when no healthy instance is listening.
 
@@ -87,7 +108,7 @@ python -X utf8 backend/wb_proxy.py --port 8788
 
 ---
 
-## 2. Dual Engines, Smart Scheduling & Rollback
+## 2. Dual Engines & Rollback
 
 Both engines are maintained in this repository and can be switched anytime in **Settings -> Gateway Engine** (sharing the same accounts, configuration, and SQLite ledger):
 
@@ -96,25 +117,7 @@ Both engines are maintained in this repository and can be switched anytime in **
 | **Python Classic (`Stable · Recommended`)** | Default on fresh installs; best compatibility & stability | Supports JSONL & SQLite; adaptive multi-process workers and cooperative SQLite group commit |
 | **Go Native (`High performance`)** | Lower memory, higher concurrency | Requires SQLite (automatic backup & verified conversion in wizard); may still have minor bugs compared to Python, switch back anytime |
 
-### 2.1 Python Classic Smart Scheduling
-
-Configured in **Settings -> Concurrency & Scheduling -> Python Run Mode** (takes effect on restart; defaults to **Auto** on fresh installs without changing the active engine):
-
-| Mode | Compute Workers | Credit Sync & Account Refresh |
-| --- | --- | --- |
-| **Auto (Recommended)** | Starts at `0`, scales up on sustained compute queuing (max `8`), reclaims idle workers | Resource-scaled concurrency, up to `4` |
-| **Eco** | Always `0` | Serial, ideal for low-memory hosts |
-| **Performance** | Pre-warmed based on CPU/RAM (max `4`) | Resource-scaled concurrency, up to `4` |
-| **Custom** | Choose `0 / 2 / 4 / 8` | Set `1–4` independently |
-
-The main process handles HTTP routing, streaming, and cooperative SQLite group commits while workers offload heavy message normalization, large payload parsing, and token estimation. Workers default to a `256 MiB` RSS recycle threshold (`WB_WORKER_RSS_MB`), and lightweight liveness is exposed at `/health/live`.
-
-### 2.2 Active Account Balance Auto-Refresh
-
-- Set `WB_CREDIT_AUTO_SYNC=1` and restart to enable debounced post-request balance refreshes (off by default; cooldowns are at least 60s per account, 90s for Raccoon).
-- Because CodeArts and Raccoon omit per-request deduction details, recent usage entries marked with `≈` are pro-rated estimates derived from balance deltas; refer to upstream billing if accounts are shared externally.
-
-### 2.3 Engine Switching & Rollback (v2.6.1 / v2.4.1)
+### Engine Switching & Rollback (v2.6.1 / v2.4.1)
 
 - **Option 1: Stay on current version, switch to Python (Recommended)**: Switch to Python in **Settings -> Gateway Engine** and restart when prompted (Go -> Python drains active requests cleanly while keeping the same SQLite ledger). If the panel is unreachable, set `WB_GATEWAY_ENGINE=python` and restart (or recreate the container); remove the env var later to restore UI switching.
 - **Option 2: Stop & back up first, then downgrade**: Stop the gateway and back up your full data directory (or export a full ZIP under **Settings -> System & Maintenance -> Backup & Restore**), then choose the target release matching your ledger:
@@ -188,7 +191,7 @@ export PYTHONPATH=backend   # PowerShell: $env:PYTHONPATH = "backend"
 python -X utf8 tests/run_all.py
 ```
 
-- **386 test suites**: 291 Python + 95 JS (`node` required on `PATH`).
+- **392 test suites**: 297 Python + 95 JS (`node` required on `PATH`).
 - Full release history: [**docs/CHANGELOG.md**](https://github.com/niyouqianma/workbuddy2api-hub/blob/main/docs/CHANGELOG.md).
 
 ---

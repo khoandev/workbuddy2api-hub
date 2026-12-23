@@ -26,7 +26,7 @@ func protocolModelDefaults(model string) protocolDefaults {
 		return protocolDefaults{128000, "high", "", "low medium high xhigh max", false}
 	case "hy4-preview", "hy4-preview-dev", "hy4-preview-f", "hy4-preview-x":
 		return protocolDefaults{64000, "high", "", "high", true}
-	case "glm-5.3":
+	case "glm-5.3", "glm-5.4":
 		return protocolDefaults{48000, "high", "", "low high max", false}
 	case "minimax-m3.1-flash":
 		return protocolDefaults{128000, "max", "", "low medium high xhigh max", true}
@@ -88,6 +88,24 @@ func protocolEffort(out protocolObject, model string) string {
 		out[key] = level
 	}
 	disabled := chatMap(out["thinking"])["type"] == "disabled"
+	if disabled {
+		if spec.mandatory {
+			delete(out, "thinking")
+			if level == "" || off {
+				level = spec.level
+				if level != "" {
+					out[key] = level
+				}
+			}
+			disabled = false
+		} else if level != "" && !off {
+			level = "none"
+			out[key] = "none"
+		}
+	} else if level == "none" && chatMap(out["thinking"])["type"] == "enabled" {
+		out["thinking"] = protocolObject{"type": "disabled"}
+		disabled = true
+	}
 	if model == "glm-5.1" {
 		if disabled {
 			delete(out, "thinking")

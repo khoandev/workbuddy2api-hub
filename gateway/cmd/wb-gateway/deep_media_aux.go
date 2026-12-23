@@ -22,7 +22,7 @@ func (g *gateway) serveAux(w http.ResponseWriter, r *http.Request) bool {
 	method := http.MethodGet
 	switch path {
 	case "/v1/balance-summary", "/v1/media/models", "/media/models", "/v1/media/tasks":
-	case "/v1/tools/search", "/v1/tools/fetch", "/v1/tools/search_fetch", "/v1/images/strip-watermark":
+	case "/v1/tools/search", "/v1/tools/fetch", "/v1/tools/search_fetch", "/v1/images/strip-watermark", "/mcp":
 		method = http.MethodPost
 	default:
 		return false
@@ -45,7 +45,7 @@ func (g *gateway) serveAux(w http.ResponseWriter, r *http.Request) bool {
 	g.mu.Unlock()
 	defer g.active.Done()
 	d := g.deep
-	if d == nil || d.blocked.Load() {
+	if d == nil {
 		return fail(503, "policy unavailable")
 	}
 	p := d.policy.Load()
@@ -60,17 +60,46 @@ func (g *gateway) serveAux(w http.ResponseWriter, r *http.Request) bool {
 		return fail(400, "invalid query")
 	}
 	secret := deepSecret(r)
+	if secret == "" {
+		return fail(401, "invalid API key")
+	}
+	// Authenticate the credential before checking the ledger block so missing
+	// or wrong keys always surface as 401 instead of 503.
+	if len(p.Keys) > 0 {
+		matched := false
+		for _, k := range p.Keys {
+			if k.Enabled && k.Secret == secret {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fail(401, "invalid API key")
+		}
+	}
+	if d.blocked.Load() {
+		return fail(503, "policy unavailable")
+	}
 	// Keep duplicate IDs, disabled keys and ambiguous secrets under dispatch's rules.
 	if _, ok := dispatch.Catalog(dispatch.Config{Keys: p.Keys}, secret, "", nil); !ok || strings.TrimSpace(secret) != secret || strings.ContainsAny(secret, "\r\n\x00") {
 		return fail(401, "invalid API key")
 	}
 	if method == http.MethodPost {
+		if path == "/mcp" {
+			owner := sha256.Sum256([]byte(secret))
+			key := auxMatchKey(p.Keys, owner)
+			g.serveMCP(w, r, p, key, secret, owner)
+			return true
+		}
 		if g.panel != nil && strings.HasPrefix(path, "/v1/tools/") {
 			// Only forward the API identity to the authenticated private worker.
 			c := r.Clone(r.Context())
 			c.Header = make(http.Header)
 			c.Header.Set("Authorization", "Bearer "+secret)
 			c.Header.Set("Content-Type", "application/json")
+			if realm := r.Header.Get("X-Realm"); realm != "" {
+				c.Header.Set("X-Realm", realm)
+			}
 			c.URL.RawQuery = ""
 			c.URL.RawPath = ""
 			c.RequestURI = path
@@ -80,14 +109,8 @@ func (g *gateway) serveAux(w http.ResponseWriter, r *http.Request) bool {
 		serveAuxPost(w, r, p)
 		return true
 	}
-	var key dispatch.Key
 	owner := sha256.Sum256([]byte(secret))
-	for _, k := range p.Keys {
-		sum := sha256.Sum256([]byte(k.Secret))
-		if k.Enabled && subtle.ConstantTimeCompare(owner[:], sum[:]) == 1 {
-			key = k
-		}
-	}
+	key := auxMatchKey(p.Keys, owner)
 	cfg := p.Config
 	if p.local != nil {
 		cfg = p.local.filter(p, cfg)
@@ -210,8 +233,10 @@ func (d *deepEngine) auxMedia(p *deepPolicy, key dispatch.Key, accounts []dispat
 			realm = "cn"
 		}
 		if len(catalogs[realm]) == 0 && len(catalogs) > 0 {
-			for name := range catalogs {
-				realm = name
+			if len(catalogs["cn"]) > 0 {
+				realm = "cn"
+			} else if len(catalogs["intl"]) > 0 {
+				realm = "intl"
 			}
 		}
 	}
@@ -269,4 +294,15 @@ func (d *deepEngine) auxTasks(visible map[string][]string, owner [32]byte, keyID
 		return strings.Compare(a["id"].(string), b["id"].(string))
 	})
 	return map[string]any{"tasks": rows[:min(len(rows), max(1, limit))], "stats": map[string]any{"total": len(rows), "pending": counts["in_progress"], "by_status": counts}}
+}
+
+func auxMatchKey(keys []dispatch.Key, owner [32]byte) dispatch.Key {
+	var key dispatch.Key
+	for _, k := range keys {
+		sum := sha256.Sum256([]byte(k.Secret))
+		if k.Enabled && subtle.ConstantTimeCompare(owner[:], sum[:]) == 1 {
+			key = k
+		}
+	}
+	return key
 }

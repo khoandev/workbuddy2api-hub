@@ -162,13 +162,15 @@ def account_credits_detail(app, handler, payload):
     if refresh or not account.credits or not account.credits.get("packages"):
         res = account.fetch_credits()
         if not res.get("ok"):
+            revoked = bool(getattr(account, "refresh_revocation_confirmed", False))
             return handler._json_panel(200, {
                 "ok": False,
                 "uid": account.uid,
                 "nickname": account.nickname,
                 "realm": account.realm,
                 "credits": account.credits,
-                "error": res.get("error", "获取积分明细失败")
+                "refreshRevocationConfirmed": revoked,
+                "error": "上游已吊销此会话，请重新授权。" if revoked else res.get("error", "获取积分明细失败")
             })
 
     return handler._json_panel(200, {
@@ -206,6 +208,9 @@ def realm(app, handler, payload):
 
 def accounts_checkin(app, payload):
     uid = payload.get("uid")
+    uids = payload.get("uids")
+    if "uids" in payload and not isinstance(uids, list):
+        raise AccountRequestError(400, "uids must be a list", "invalid_request_error")
     # 批量默认仍是国内版（老面板的「一键国内版签到」不带 realm）；国际版入口
     # 显式传 realm=intl，只处理国际版账号。
     realm_filter = str(payload.get("realm", "cn")).strip().lower()
@@ -215,14 +220,33 @@ def accounts_checkin(app, payload):
     # 只挑有个人成长体系的号：静态 API Key 与企业号都没有，签到端点对它们
     # 一律拒绝，发过去只是白烧一次上游请求。
     # 任务开关（#521）同样要遵守：停用任务参与的号不跑签到。
-    targets = ([app.POOL.get(uid)] if uid
-               else [a for a in (app.POOL.accounts if app.POOL else [])
-                     if a.realm == realm_filter
-                     and a.task_active()
-                     and not a.uses_enterprise_billing()])
-    targets = [a for a in targets if a is not None]
-    if uid and "realm" in payload and targets and targets[0].realm != realm_filter:
-        raise AccountRequestError(400, "account realm mismatch", "invalid_request_error")
+    skipped_api_key = 0
+    skipped_enterprise = 0
+    skipped_tasks_off = 0
+    realm_total = 0
+    if uid:
+        targets = [app.POOL.get(uid)]
+        targets = [a for a in targets if a is not None]
+        if "realm" in payload and targets and targets[0].realm != realm_filter:
+            raise AccountRequestError(400, "account realm mismatch", "invalid_request_error")
+    else:
+        uid_set = {str(u).strip() for u in uids if str(u).strip()} if isinstance(uids, list) and uids else None
+        pool_accounts = list(app.POOL.accounts if app.POOL else [])
+        realm_candidates = [
+            a for a in pool_accounts
+            if a.realm == realm_filter and (uid_set is None or str(a.uid) in uid_set)
+        ]
+        realm_total = len(realm_candidates)
+        targets = []
+        for a in realm_candidates:
+            if getattr(a, "is_api_key", False):
+                skipped_api_key += 1
+            elif a.uses_enterprise_billing():
+                skipped_enterprise += 1
+            elif not a.task_active():
+                skipped_tasks_off += 1
+            else:
+                targets.append(a)
     results = []
     if uid:
         for account in targets:
@@ -256,63 +280,36 @@ def accounts_checkin(app, payload):
             app.add_log_entry(f"[任务福利] 账号 [{nick}] 每日签到: {res.get('msg') if res.get('ok') else res.get('error')}",
                           level="INFO" if res.get("ok") else "WARN", tag="tasks")
             results.append({"uid": account.uid, "nickname": account.nickname, **res})
-    return {"results": results, "accounts": app.account_views()}
+    skipped_total = skipped_tasks_off + skipped_enterprise + skipped_api_key
+    return {
+        "results": results,
+        "accounts": app.account_views(),
+        "realm_total": realm_total,
+        "skipped": {
+            "tasks_off": skipped_tasks_off,
+            "enterprise": skipped_enterprise,
+            "api_key": skipped_api_key,
+            "total": skipped_total,
+        },
+    }
+
+
+def _daily_chat_retired_reply(app):
+    return {
+        "ok": False,
+        "retired": True,
+        "error": "WorkBuddy 国际版官方已取消每日活跃奖励（改由每日签到发放），该功能已下线",
+        "results": [],
+        "accounts": app.account_views(),
+    }
 
 
 def accounts_daily_chat(app, payload):
-    uid = payload.get("uid")
-    uids = payload.get("uids")
-    if uid:
-        targets = [app.POOL.get(uid)]
-    elif isinstance(uids, list):
-        # 「未活跃打卡一键打卡」：面板把今天还没打过卡的国际版账号列成名单送进来，
-        # 这里只按名单精确执行——已经打过的那批不再打第二遍（重复打卡不给积分，
-        # 只白烧账号额度），名单外的账号也不碰。
-        #
-        # 空名单就是「一个都不打」：名单是调用方的明确意图，不能悄悄回落成
-        # 「全部账号」——那正好和这个按钮要的效果相反。要打全部就别传 uids。
-        wanted = {str(item) for item in uids if item}
-        targets = [a for a in app.POOL.accounts
-                   if a.realm == "intl" and a.task_active() and str(a.uid) in wanted]
-    else:
-        targets = app.POOL.task_accounts("intl")
-    targets = [a for a in targets if a is not None]
-    results = []
-    for account in targets:
-        if account is None:
-            continue
-        res = account.daily_chat(trigger="manual")
-        # 与网页通道打卡那条一样把结果写进运行日志：msg 里带着网页通道是
-        # completed 还是失败原因，面板上光看 toast 的「成功」看不出来。
-        nick = account.nickname or account.uid[:8]
-        app.log(f"[任务福利] 账号 [{nick}] 每日活跃打卡: {res.get('msg') if res.get('ok') else res.get('error')}",
-            level="INFO" if res.get("ok") else "WARN", tag="tasks")
-        results.append({"uid": account.uid, "nickname": account.nickname, **res})
-    return {"results": results, "accounts": app.account_views()}
+    return _daily_chat_retired_reply(app)
 
 
 def accounts_daily_chat_web(app, payload):
-    """网页通道打卡：只建网页端会话，不发桌面端那条轻量对话。
-
-    手动触发用。刻意不写 lastDailyChat——那是「今天已经打过卡」的闸门，
-    手动补一次不该让定时巡检跳过当天的正常流程。
-    """
-    uid = payload.get("uid")
-    if uid:
-        targets = [app.POOL.get(uid)]
-    else:
-        targets = app.POOL.task_accounts("intl")
-    targets = [a for a in targets if a is not None]
-    results = []
-    for account in targets:
-        if account is None:
-            continue
-        res = account.daily_chat_web(trigger="manual")
-        nick = account.nickname or account.uid[:8]
-        app.log(f"[任务福利] 账号 [{nick}] 网页通道打卡: {res.get('conversation') if res.get('ok') else res.get('error')}",
-            level="INFO" if res.get("ok") else "WARN", tag="tasks")
-        results.append({"uid": account.uid, "nickname": account.nickname, **res})
-    return {"results": results, "accounts": app.account_views()}
+    return _daily_chat_retired_reply(app)
 
 
 def accounts_login_start(app, handler, payload):
@@ -447,6 +444,9 @@ def accounts_refresh(app, payload):
     import wb_workers
 
     def refresh(account):
+        revoked = {"uid": account.uid, "ok": False, "error": "上游已吊销此会话，请重新授权。"}
+        if getattr(account, "refresh_revocation_confirmed", False):
+            return revoked
         if os.environ.get("WB_GO_PARENT") == "1":
             if getattr(account, "is_api_key", False):
                 return {"uid": account.uid, "ok": False, "error": "静态 API Key 无需刷新凭证"}
@@ -459,6 +459,8 @@ def accounts_refresh(app, payload):
                 except (OSError, http.client.HTTPException, ValueError, RecursionError):
                     ok, err = False, "Go 网关刷新请求失败，凭证仍会到期自动刷新"
                 account.sync_managed_credential()
+                if getattr(account, "refresh_revocation_confirmed", False):
+                    return revoked
                 return {"uid": account.uid, "ok": ok, "error": err}
             account.sync_managed_credential()
             return {"uid": account.uid, "ok": False, "error": "Go 自主模式下凭证由 Go 内核自动托管刷新"}
@@ -470,6 +472,7 @@ def accounts_refresh(app, payload):
         upstream_sent = False
         for account in work_targets:
             will_call = (not getattr(account, "is_api_key", False)
+                         and not getattr(account, "refresh_revocation_confirmed", False)
                          and getattr(account, "refresh_token", True) not in ("", None))
             if not uid and will_call and upstream_sent:
                 delay = wb_settings.sample_checkin_delay(app.ACCOUNTS_DIR)
@@ -765,6 +768,20 @@ def accounts_set_all(app, payload):
             raise AccountRequestError(
                 404, "no such account: %s" % ", ".join(missing[:5]),
                 "invalid_request_error")
+        if "tasksEnabled" in payload and "enabled" not in payload:
+            raw_tasks = payload.get("tasksEnabled")
+            if not isinstance(raw_tasks, bool):
+                raise AccountRequestError(400, "tasksEnabled must be true or false",
+                                   "invalid_request_error")
+            changed = app.POOL.set_tasks_enabled_many(wanted, raw_tasks)
+            app.log("selected accounts tasks: %d %s"
+                % (len(changed),
+                   "enabled" if raw_tasks else "disabled"))
+            return {
+                "changed": len(changed),
+                "uids": changed,
+                "accounts": app.account_views(),
+            }
         raw_enabled = payload.get("enabled")
         if not isinstance(raw_enabled, bool):
             raise AccountRequestError(400, "enabled must be true or false",

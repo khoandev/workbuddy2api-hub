@@ -46,6 +46,8 @@ import json
 import os
 import wb_ledger
 import re
+import shutil
+import tempfile
 import threading
 import time
 
@@ -1596,6 +1598,8 @@ def build_snapshot(or_models, previous=None, extra_ids=None, variants=None):
 _policy_lock = threading.RLock()
 _policies_cache = {"key": None, "data": None}
 _timeline_cache = {"key": None, "data": None}
+_TIMELINE_COMPACT_MIN_BYTES = 256 * 1024
+_timeline_compacted_paths = set()
 _data_dir_override = None
 _DEFAULT_DATA_DIR = str(wb_layout.DATA / "usage")
 
@@ -1882,11 +1886,141 @@ def load_timeline(*, fresh=False):
     with _policy_lock:
         if _timeline_cache["key"] == key and _timeline_cache["data"] is not None:
             return _timeline_cache["data"]
-    rows = [r for r in _read_jsonl(path) if isinstance(r.get("policies"), dict)]
-    rows.sort(key=lambda r: _as_float(r.get("at")))
+    raw_rows = [
+        r for r in _read_jsonl(path)
+        if isinstance(r.get("policies"), dict) or isinstance(r.get("delta"), dict)
+    ]
+    raw_rows.sort(key=lambda r: _as_float(r.get("at")))
+    rows = []
+    running = {}
+    for r in raw_rows:
+        if isinstance(r.get("policies"), dict):
+            running = dict(r["policies"])
+        else:
+            running = dict(running)
+            running.update(r["delta"])
+            for rm in (r.get("removed") or ()):
+                running.pop(rm, None)
+        rows.append({"at": r.get("at"), "policies": running})
     with _policy_lock:
         _timeline_cache.update({"key": key, "data": rows})
     return rows
+
+
+def compact_timeline(path=None, *, backup=True, min_compressible=2):
+    """Compact legacy full-snapshot rows in pricing-timeline.jsonl into anchor + deltas.
+
+    Preserves exact timestamp->policy resolution, writes a .bak copy once before
+    replacing atomically, and skips rewriting when fewer than min_compressible
+    legacy full-snapshot rows would shrink.
+    """
+    target = path or timeline_path()
+    with _policy_lock:
+        if not os.path.isfile(target):
+            return {"compacted": False, "reason": "missing"}
+        bytes_before = os.path.getsize(target)
+        raw_rows = [
+            r for r in _read_jsonl(target)
+            if isinstance(r.get("policies"), dict) or isinstance(r.get("delta"), dict)
+        ]
+        if len(raw_rows) < 2:
+            return {"compacted": False, "rows_before": len(raw_rows), "rows_after": len(raw_rows)}
+        raw_rows.sort(key=lambda r: _as_float(r.get("at")))
+        canonical = []
+        running = {}
+        for r in raw_rows:
+            if isinstance(r.get("policies"), dict):
+                running = dict(r["policies"])
+            else:
+                running = dict(running)
+                running.update(r["delta"])
+                for rm in (r.get("removed") or ()):
+                    running.pop(rm, None)
+            canonical.append((r.get("at"), running))
+
+        encoded = []
+        prev = None
+        compressible = 0
+        for idx, (at_val, policies) in enumerate(canonical):
+            orig = raw_rows[idx]
+            is_orig_full = isinstance(orig.get("policies"), dict)
+            if prev is None:
+                encoded.append({"at": at_val, "policies": policies})
+                prev = policies
+                continue
+            if policies == prev:
+                if is_orig_full:
+                    compressible += 1
+                continue
+            delta = {m: pid for m, pid in policies.items() if prev.get(m) != pid}
+            removed = [m for m in prev if m not in policies]
+            if len(delta) + len(removed) < max(1, len(policies) // 2):
+                entry = {"at": at_val, "delta": delta}
+                if removed:
+                    entry["removed"] = removed
+                encoded.append(entry)
+                if is_orig_full:
+                    compressible += 1
+            else:
+                encoded.append({"at": at_val, "policies": policies})
+            prev = policies
+
+        if compressible < int(min_compressible):
+            return {"compacted": False, "rows_before": len(raw_rows), "rows_after": len(encoded)}
+
+        # Self-verify replayed output matches canonical state at every original timestamp.
+        replay_states = []
+        replay_cur = {}
+        for r in encoded:
+            if isinstance(r.get("policies"), dict):
+                replay_cur = dict(r["policies"])
+            else:
+                replay_cur = dict(replay_cur)
+                replay_cur.update(r["delta"])
+                for rm in (r.get("removed") or ()):
+                    replay_cur.pop(rm, None)
+            replay_states.append((_as_float(r.get("at")), replay_cur))
+        ri = 0
+        for at_val, want in canonical:
+            t_at = _as_float(at_val)
+            while ri + 1 < len(replay_states) and replay_states[ri + 1][0] <= t_at:
+                ri += 1
+            if replay_states[ri][1] != want:
+                return {"compacted": False, "reason": "verification_mismatch"}
+
+        bak_path = target + ".bak"
+        bak_written = None
+        if backup and not os.path.exists(bak_path):
+            shutil.copy2(target, bak_path)
+            bak_written = bak_path
+        folder = os.path.dirname(target) or "."
+        fd, tmp = tempfile.mkstemp(prefix=".pricing-timeline.", suffix=".tmp", dir=folder)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                for row in encoded:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target)
+            tmp = None
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        _timeline_cache.update({"key": None, "data": None})
+        _forget_file_key(target)
+        _timeline_compacted_paths.add(os.path.abspath(target))
+        bytes_after = os.path.getsize(target)
+        return {
+            "compacted": True,
+            "rows_before": len(raw_rows),
+            "rows_after": len(encoded),
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "backup": bak_written,
+        }
 
 
 def current_assignment():
@@ -2107,7 +2241,7 @@ def gap_items(or_models, by_norm=None, extra_ids=None, variants=None, priced=())
         counts[reason] += 1
         item = {"model": mid, "reason": reason}
         if reason != "alias":
-            item["candidates"] = suggest_matches(mid, or_models)
+            item["candidates"] = suggest_matches(mid, or_models, limit=8)
         items.append(item)
     summary = {
         "total": counts["or_missing"] + counts["variant_unmatched"],
@@ -2223,12 +2357,27 @@ def record_policies(doc, at=None, merge=False):
         if assignment and assignment != previous:
             path = timeline_path()
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            row = {"at": stamp, "policies": assignment}
+            if previous and (_previous_at is None or stamp >= _previous_at):
+                delta = {m: pid for m, pid in assignment.items() if previous.get(m) != pid}
+                removed = [m for m in previous if m not in assignment]
+                if len(delta) + len(removed) < max(1, len(assignment) // 2):
+                    row = {"at": stamp, "delta": delta}
+                    if removed:
+                        row["removed"] = removed
             with wb_ledger.data_file(path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"at": stamp, "policies": assignment},
-                                    ensure_ascii=False) + "\n")
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
             _timeline_cache.update({"key": None, "data": None})
             _forget_file_key(path)
             changed = True
+            abs_tl = os.path.abspath(path)
+            if abs_tl not in _timeline_compacted_paths:
+                _timeline_compacted_paths.add(abs_tl)
+                try:
+                    if os.path.getsize(path) >= _TIMELINE_COMPACT_MIN_BYTES:
+                        compact_timeline(path, backup=True)
+                except Exception:
+                    pass
     return len(fresh), changed, assignment
 
 
@@ -2746,13 +2895,35 @@ class PriceRefresher(threading.Thread):
             self._gap_cache = {"at": time.time(), "items": items, "summary": summary}
         return items, summary
 
+    def startup_delay(self, seconds, came_from_off=False):
+        """First-iteration plan: (fetch_now, delay_seconds).
+
+        A restart with an existing timeline used to wait a full interval before
+        the first fetch, even when the newest timeline row was already older
+        than that interval. That kept quoting stale prices for another full
+        interval after a long pause. Fetch immediately when there is no
+        timeline or the newest row is already due; otherwise wait only the
+        remaining time.
+        """
+        seconds = max(0.0, _as_float(seconds))
+        if came_from_off:
+            # 关闭期间没有取价，重新打开必须立刻补一轮。
+            return True, 0.0
+        at, _assignment = current_assignment()
+        if at is None:
+            return True, 0.0
+        age = max(0.0, time.time() - at)
+        if age >= seconds:
+            return True, 0.0
+        return False, max(0.0, seconds - age)
+
     def run(self):
-        # 两种情况要立刻抓一次价：首次启动还没有任何价格历史（面板才立刻有
-        # 东西可看），以及总开关刚从关闭切回打开。后者是补算的关键——关闭
-        # 期间没有取价，打开后这一份会落到关闭期间那些请求上：先有价、后被
-        # 调用过的模型按 policy_ref_at 的补算分支取到它（面板标 `*`），关闭
-        # 期间才第一次出现的模型则靠这次取价进入策略表。已经取过价的正常
-        # 重启不重复抓。
+        wb_usage_io.set_thread_name("wb-price-ref")
+        # 首次启动以及从「关闭」切回「打开」时要先判断一次：
+        #   - 没有历史价 → 立刻抓；
+        #   - 最新历史价已经超过刷新间隔 → 立刻补抓；
+        #   - 还没到期 → 只等剩余时间，不再傻等一个完整周期。
+        # 从关闭切回打开始终立刻抓：关闭期间没有取价，必须补一轮。
         first = True
         came_from_off = False
         while not self._stop_event.is_set():
@@ -2772,20 +2943,28 @@ class PriceRefresher(threading.Thread):
                 came_from_off = True
                 continue
             if first or came_from_off:
-                should_fetch = came_from_off or not load_timeline()
+                should_fetch, delay = self.startup_delay(
+                    seconds, came_from_off=came_from_off)
                 first = False
                 came_from_off = False
                 if should_fetch:
+                    ok = False
                     try:
-                        self.run_once()
+                        ok, _msg = self.run_once()
                     except Exception as exc:
                         self.log("首次抓取异常：%s" % exc)
-            self.next_run = time.time() + seconds
-            if self._stop_event.is_set():
-                return
-            if self._wake.wait(seconds):
-                self._wake.clear()
-                continue
+                    # 抓成功按完整间隔排下一次；失败时别在大间隔部署上
+                    # 再等 60 小时，先 15 分钟内重试一次。
+                    delay = seconds if ok else min(seconds, 15 * 60.0)
+                self.next_run = time.time() + delay
+                if self._wake.wait(delay):
+                    self._wake.clear()
+                    continue
+            else:
+                self.next_run = time.time() + seconds
+                if self._wake.wait(seconds):
+                    self._wake.clear()
+                    continue
             if self._stop_event.is_set():
                 break
             try:

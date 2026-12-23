@@ -1,12 +1,15 @@
 """ResponsesRoutes mixin for the public gateway. See wb_proxy for runtime composition."""
 
 import json
+import socket
 import time
 import urllib.error
 import urllib.request
 import wb_accounts
 import wb_codearts
 import wb_realm_fallback
+import wb_redact
+import wb_settings
 from wb_usage_events import codearts_blocked_response
 import wb_webtools
 
@@ -52,6 +55,11 @@ class ResponsesRoutes:
         all_tools.extend(app.additional_tools_from_input(payload))
         custom_names = app.custom_tool_names(all_tools)
         chat_req = app.responses_to_chat(payload, compaction=compaction)
+        redact_cfg = wb_settings.prompt_redact(app.ACCOUNTS_DIR)
+        redact_session = wb_redact.RedactSession(redact_cfg) if redact_cfg.get("enabled") else None
+        self._redact_session = redact_session
+        if redact_session is not None:
+            chat_req = redact_session.redact_payload(chat_req, route="chat")
         if req_realm not in ("codearts", "raccoon"):
             app._normalize_client_effort(self, chat_req)
         ns_map = chat_req.pop("_namespace_map", None)
@@ -273,8 +281,15 @@ class ResponsesRoutes:
                   "session_key": session_key,
                   "realm": realm}
         first_ms = None
+        out_buf = []
         heartbeat = app.SSEHeartbeat(
             lambda data: (self.wfile.write(data), self.wfile.flush()))
+
+        def flush_out():
+            if out_buf:
+                heartbeat.write(b"".join(out_buf))
+                del out_buf[:]
+
         try:
             with heartbeat:
                 # 一轮跑完如果模型要的是 web_search / web_fetch，就由反代
@@ -286,10 +301,22 @@ class ResponsesRoutes:
                     holder.pop("reasoning_content", None)
                     holder.pop("suppress_completion", None)
                     holder["suppress_lifecycle"] = rounds > 0
-                    for frame in app.stream_responses_events(upstream, model, holder):
-                        if first_ms is None:
-                            first_ms = int((time.time() - t_start) * 1000)
-                        heartbeat.write(app.clean_responses_frame(frame))
+                    disconnect = app.Handler._ChatDisconnect(
+                        getattr(self, "connection", None), upstream)
+
+                    def before_read(_disc=disconnect):
+                        flush_out()
+                        if _disc.cancelled or (not isinstance(_disc.sock, socket.socket)
+                                and isinstance(_disc.client, socket.socket) and _disc._gone()):
+                            raise ConnectionAbortedError("responses client disconnected")
+
+                    with disconnect:
+                        for frame in app.stream_responses_events(
+                                upstream, model, holder, before_read=before_read):
+                            if first_ms is None:
+                                first_ms = int((time.time() - t_start) * 1000)
+                            out_buf.append(app.clean_responses_frame(frame))
+                        flush_out()
                     # 每一轮的 token 都是真的花掉的，记帐要加总
                     total_usage = app.sum_usage(total_usage, holder.get("usage"))
                     internal = holder.get("internal_calls") or []
@@ -317,10 +344,24 @@ class ResponsesRoutes:
                          outcome="client_aborted", key=self._key_id(), effort=effort)
             return
         except wb_codearts.CodeArtsContentBlocked as exc:
+            try:
+                if out_buf:
+                    self.wfile.write(b"".join(out_buf))
+                    self.wfile.flush()
+                    del out_buf[:]
+            except Exception:
+                pass
             return codearts_blocked_response(
                 self, model, exc, t_start, self._key_id(), protocol="responses",
                 streaming=True, usage=holder.get("usage"), first_ms=first_ms)
         except Exception as exc:
+            try:
+                if out_buf:
+                    self.wfile.write(b"".join(out_buf))
+                    self.wfile.flush()
+                    del out_buf[:]
+            except Exception:
+                pass
             wall = int((time.time() - t_start) * 1000)
             app.record_error(model, 502, "stream aborted: %s" % exc,
                          elapsed_ms=wall, account=account.uid,
@@ -382,6 +423,9 @@ class ResponsesRoutes:
             while True:
                 try:
                     chat_obj = app.aggregate_stream(upstream, model, None)
+                    redact_session = getattr(self, "_redact_session", None)
+                    if redact_session is not None and redact_session.has_entries():
+                        redact_session.restore_chat_response(chat_obj)
                 except wb_codearts.CodeArtsContentBlocked as exc:
                     return codearts_blocked_response(
                         self, model, exc, t_start, self._key_id(), protocol="responses")

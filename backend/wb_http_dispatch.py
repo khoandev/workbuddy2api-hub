@@ -64,7 +64,7 @@ class GatewayDispatch:
             or path in ("/v1/media/models", "/media/models")
         )
         is_text_route = path in (
-            "/v1/models", "/models", "/v1/balance-summary",
+            "/v1/models", "/models", "/codex/models", "/v1/balance-summary",
             "/usage", "/v1/usage", "/usage/recent", "/usage/analytics", "/usage/live",
             "/usage/model-credit-trend",
             "/usage/by-account", "/usage/remaining", "/usage/perf",
@@ -94,7 +94,7 @@ class GatewayDispatch:
             # 小浣熊 OAuth 浏览器环回回调：不带面板会话，靠 state 匹配会话。
             return self._get_raccoon_oauth_callback(query)
         if (getattr(getattr(self, "server", None), "managed_panel", False) is True
-                and path in ("/v1/models", "/models", "/v1/media/models", "/v1/media/tasks",
+                and path in ("/v1/models", "/models", "/codex/models", "/v1/media/models", "/v1/media/tasks",
                              "/v1/usage", "/v1/balance-summary") and not self._panel_ok()):
             return self._error(401, "panel password required", "invalid_request_error")
         if self._is_panel_route(path) and not self._panel_ok():
@@ -137,6 +137,8 @@ class GatewayDispatch:
             return self._get_v1_balance_summary()
         if path in ("/v1/models", "/models"):
             return self._get_v1_models()
+        if path == "/codex/models":
+            return self._get_codex_models(query)
         if path == "/v1/media/tasks":
             return self._get_media_tasks(query)
         if path.startswith("/v1/videos/"):
@@ -442,6 +444,13 @@ class GatewayDispatch:
             if payload is None:
                 return
             return self._route_catalog_refresh(payload)
+        if path == "/catalog/test-models":
+            if not self._panel_ok():
+                return self._error(401, "panel password required", "invalid_request_error")
+            payload = self._payload_or_error()
+            if payload is None:
+                return
+            return self._route_catalog_test_models(payload)
         if path == "/quota-scan/run":
             if not self._panel_ok():
                 return self._error(401, "panel password required", "invalid_request_error")
@@ -485,6 +494,15 @@ class GatewayDispatch:
             # MCP 端点自己读 body：它的错误必须是 JSON-RPC 的 -32700 / -32600，
             # 而不是网关惯用的 `{"error": ...}` 信封——客户端按协议解析，给它
             # OpenAI 形状等于没回。所以在这里就分流，不进下面那套 payload 逻辑。
+            # In Go managed_panel mode, Go owns API-key auth and media execution
+            # and forwards only read-only get_model_remaining over the verified
+            # private channel.
+            if (getattr(getattr(self, "server", None), "managed_panel", False) is True
+                    and getattr(self, "_hybrid_verified", False) is True):
+                self.key_entry = app.identify_key(self._supplied_key())
+                if not self.key_entry:
+                    return self._error(401, "invalid API key", "invalid_request_error")
+                return self._handle_mcp(allowed_tools=("get_model_remaining",))
             if not self._authorized():
                 return
             return self._handle_mcp()

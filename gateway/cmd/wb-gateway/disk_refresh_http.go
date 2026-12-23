@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -64,6 +65,71 @@ func refreshClaims(token string) (refreshJWTClaims, bool) {
 	return claims, true
 }
 
+// Only fixed diagnostics may cross the disk/panel boundary. Neither 12153
+// nor invalid_grant alone establishes that the refresh token was revoked.
+type refreshRevocation string
+
+func (e refreshRevocation) Error() string { return string(e) }
+
+var (
+	revokedToken       = regexp.MustCompile(`(?i)\brefresh[ _]token[ _]revoked\b`)
+	externalRevocation = regexp.MustCompile(`(?i)\bexternalRevocation\b(?:["']?\s*[:=]\s*["']?(false|0)\b)?`)
+	refreshCode12153   = regexp.MustCompile(`\b12153\b`)
+)
+
+// Older lastAuthError entries may contain the original HTTP error. Apply
+// the same field allowlist to those records and to new refresh failures.
+func refreshRevocationReason(text string) string {
+	text = strings.TrimSpace(text)
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "<html") || strings.HasPrefix(lower, "http ") &&
+		!strings.HasPrefix(lower, "http 400") && !strings.HasPrefix(lower, "http 401") {
+		return ""
+	}
+	if i := strings.IndexByte(text, '{'); i >= 0 {
+		raw := []byte(text[i:])
+		var body map[string]any
+		if !unambiguousJSON(raw) || json.Unmarshal(raw, &body) != nil {
+			return ""
+		}
+		var messages []string
+		for _, fields := range []map[string]any{body, chatMap(body["error"]), chatMap(body["data"])} {
+			if fields["code"] == float64(12153) || fields["code"] == "12153" {
+				messages = append(messages, "12153")
+			}
+			if fields["externalRevocation"] == true {
+				messages = append(messages, "externalRevocation")
+			}
+			for _, key := range []string{"msg", "message", "error", "error_description", "reason"} {
+				if msg, ok := fields[key].(string); ok {
+					messages = append(messages, msg)
+				}
+			}
+		}
+		text = strings.Join(messages, "\n")
+	}
+	token := revokedToken.MatchString(text)
+	marker := externalRevocation.FindStringSubmatch(text)
+	external := marker != nil && marker[1] == "" // Ignore externalRevocation=false in legacy messages.
+	if !token && !external {
+		return ""
+	}
+	var markers []string
+	if refreshCode12153.MatchString(text) {
+		markers = append(markers, "12153")
+	}
+	if strings.Contains(strings.ToLower(text), "invalid_grant") {
+		markers = append(markers, "invalid_grant")
+	}
+	if token {
+		markers = append(markers, "refresh token revoked")
+	}
+	if external {
+		markers = append(markers, "externalRevocation")
+	}
+	return strings.Join(markers, " ")
+}
+
 func exchangeRefresh(parent context.Context, a refreshAccount, proxy string, tr http.RoundTripper) (string, string, int64, error) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
@@ -88,10 +154,10 @@ func exchangeRefresh(parent context.Context, a refreshAccount, proxy string, tr 
 		default:
 			return "", "", 0, errRefreshProxy
 		}
-		domain, origin, ua, source, lang = "copilot.tencent.com", "https://www.codebuddy.cn", "WorkBuddy/5.11.3", "workbuddy", "zh-CN"
+		domain, origin, ua, source, lang = "copilot.tencent.com", "https://www.codebuddy.cn", "WorkBuddy/5.13.1", "workbuddy", "zh-CN"
 	case "intl":
 		base = "https://www.workbuddy.ai"
-		domain, origin, ua, source, lang = "www.workbuddy.ai", base, "WorkBuddy/5.11.7", "plugin", "en-US"
+		domain, origin, ua, source, lang = "www.workbuddy.ai", base, "WorkBuddy/5.12.5", "plugin", "en-US"
 	default:
 		return "", "", 0, errRefreshAccount
 	}
@@ -130,13 +196,22 @@ func exchangeRefresh(parent context.Context, a refreshAccount, proxy string, tr 
 		return "", "", 0, errRefreshRemote
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnauthorized {
 		return "", "", 0, errRefreshRemote
 	}
 	const limit = 1 << 20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(raw) > limit || !utf8.Valid(raw) {
+		return "", "", 0, errRefreshRemote
+	}
+	if resp.StatusCode != http.StatusOK {
+		if reason := refreshRevocationReason(string(raw)); reason != "" {
+			return "", "", 0, refreshRevocation("HTTP " + strconv.Itoa(resp.StatusCode) + ": " + reason)
+		}
+		return "", "", 0, errRefreshRemote
+	}
 	var envelope struct{ Data json.RawMessage }
-	if err != nil || len(raw) > limit || !utf8.Valid(raw) || !unambiguousJSON(raw) || json.Unmarshal(raw, &envelope) != nil {
+	if !unambiguousJSON(raw) || json.Unmarshal(raw, &envelope) != nil {
 		return "", "", 0, errRefreshRemote
 	}
 	type credentials struct {

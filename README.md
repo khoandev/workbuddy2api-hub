@@ -3,7 +3,11 @@
 **简体中文** | [English](README_EN.md)
 
 > [!IMPORTANT]
+> **项目说明**：本项目为原仓库 `ardeyouxipianyi/workbuddy2api-hub` 原作者继续开发与持续维护的后续版本。
+>
 > **官方交流群**：[https://t.me/wb2apihub](https://t.me/wb2apihub)
+>
+> **赞助与合作**：诚邀赞助本项目持续开发与维护，欢迎联系 [ardeyouxipianyi@gmail.com](mailto:ardeyouxipianyi@gmail.com)，或通过官方交流群联系。
 >
 > **凭证安全**：本网关在本地运行并仅从本地账号目录（源码新装 `data/accounts/`，便携/Docker 发行包 `accounts/`）读取用户导入的凭证，不包含任何第三方上传或隐蔽收集逻辑。如曾暴露到公网，请立即停止暴露并前往官方吊销授权。
 
@@ -11,19 +15,36 @@
 > **风险提示**：2026-10-23 起上游显著收紧非官方客户端拦截；本项目仅供协议学习与个人自用，请优先使用官方客户端，勿用主账号、勿共享或转售，使用导致的限流、风控或封禁由使用者自行承担。
 
 <p align="center">
-  <a href="https://github.com/niyouqianma/workbuddy2api-hub/releases"><img src="https://img.shields.io/badge/Release-v2.7.7-2496ED?style=flat-square" alt="Version 2.7.7"></a>
+  <a href="https://github.com/niyouqianma/workbuddy2api-hub/releases"><img src="https://img.shields.io/badge/Release-v2.8.5-2496ED?style=flat-square" alt="Version 2.8.5"></a>
   <img src="https://img.shields.io/badge/Python-3.9+-blue.svg?style=flat-square" alt="Python">
   <img src="https://img.shields.io/badge/API-OpenAI_Compatible-412991?style=flat-square" alt="OpenAI API">
   <img src="https://img.shields.io/badge/Dual_Engine-Python_&_Go-0DBD8B?style=flat-square" alt="Dual Engine">
   <img src="https://img.shields.io/badge/License-MIT-green.svg?style=flat-square" alt="License">
 </p>
 
+## 合作伙伴
+
+<a href="https://www.ipwo.net/?ref=githubworkbuddy2apihub"><img width="5120" height="601" alt="IPWO 住宅代理" src="https://github.com/user-attachments/assets/e74e1c0a-d60f-46df-ae2f-84cbfb796db2" /></a>
+
+IPWO动态住宅代理免费测试，静态住宅代理低至9.9元/月/条，覆盖195+地区纯净代理资源。
+支持 HTTP(S) 和 SOCKS5 协议、国家与城市级定位及灵活会话设置，可为 AI API 网关、多账号管理和跨区域网络访问提供代理支持。优惠码：`0204`
+
+注册地址：https://www.ipwo.net/?ref=githubworkbuddy2apihub
+
+---
+
+<a href="https://proxylane.dev/go/wb2api-gh"><img width="2560" height="320" alt="ProxyLane 住宅代理" src="https://github.com/niyouqianma/workbuddy2api-hub/releases/download/v2.8.0/proxylane_workbuddy2api_2560x320.png" /></a>
+
+ProxyLane：原生静态 ISP 和动态住宅代理，支持 HTTP 和 SOCKS5，可以给每个账号的代理槽配一个固定 IP。98.7%的住宅 IP 经 Scamalytics 评定为低风险。群友首单输入优惠码 `WB2API30` 享 7 折，静态ISP、住宅、手机代理都适用。
+
+注册地址：https://proxylane.dev/go/wb2api-gh
+
 ## 核心特性
 
 - **四出口统一接口**：聚合 WorkBuddy（国际版 / 国内版）、CodeArts 与小浣熊（Raccoon），提供标准 OpenAI Chat / Responses（及可选 Anthropic Messages）接口，适配 Codex、Claude Code、NextChat 等客户端。
 - **开箱即用与多端部署**：提供 Windows 便携版、Docker / NAS（群晖 / 飞牛 / 绿联）一键部署与源码运行，内置 Python / Go 双内核可随时切换。
 - **多账号池与出口隔离**：支持浏览器 OAuth 导入、每账号独立 HTTP/SOCKS5 代理槽、设备指纹隔离、配额轮转与自动故障转移。
-- **自动化福利与签到**：内置国内版成长任务与运营福利、国际版每日活跃与签到、CodeArts 自动签到；需真人操作的手机端/关注/公益任务只提示、不伪造。
+- **自动化福利与签到**：内置国内版成长任务与运营福利、国际版每日签到、CodeArts 自动签到；需真人操作的手机端/关注/公益任务只提示、不伪造。
 - **可视化看板与 Key 分发**：实时请求与积分透视、多 API Key 权限分发（出口/模型/账号白名单）与额度护栏。
 - **一键工作台启动**：Windows 下 `start-workbuddy-all.bat` 会先通过 `--probe-only` 探测已有健康实例，未运行时再拉起网关并打开工作台，避免重复启动。
 
@@ -87,7 +108,7 @@ python -X utf8 backend/wb_proxy.py --port 8788
 
 ---
 
-## 二、双内核、智能调度与回退
+## 二、双内核与回退
 
 本项目**同时维护两套内核**，首次进入新版面板会弹出统一向导供确认，之后可在「设置 → 网关内核」随时切换（两者共用账号、配置与 SQLite 账本）：
 
@@ -96,25 +117,7 @@ python -X utf8 backend/wb_proxy.py --port 8788
 | **Python 经典内核（稳定 · 推荐）** | 新装默认，成熟稳定、兼容性最佳 | 支持 JSONL 与 SQLite；支持智能多进程计算池与 SQLite 并发分组提交 |
 | **Go 原生内核（性能好）** | 低内存、高并发 | 需使用 SQLite 账本（向导自动备份并核对转换）；仍可能存在少量 Bug，稳定性不如 Python，支持随时切回 |
 
-### 1. Python 经典内核智能调度
-
-在「设置 → 并发与调度设置 → Python 运行模式」中选择，保存后重启生效（新装及未手动指定 `python_workers` 的环境默认启用「智能自动」，调整此项不会切换网关内核）：
-
-| 模式 | 计算子进程 | 积分查询与账号刷新 |
-| --- | --- | --- |
-| **智能自动（推荐）** | 启动为 0，持续计算拥堵时按需扩容（最多 8 个），空闲自动回收 | 按资源并发，最多 4 路 |
-| **节能模式** | 始终为 0 | 串行，适合低内存设备 |
-| **高性能模式** | 按资源预启动并保留（最多 4 个） | 按资源并发，最多 4 路 |
-| **自定义** | 可选 `0 / 2 / 4 / 8` | 独立设置 `1–4` 路 |
-
-主进程负责 HTTP 路由、流式传输与 SQLite 并发分组提交，子进程分担消息整理、大块解析与长文本估算等本地重计算；子进程默认内存回收阈值 `256 MiB`（可通过 `WB_WORKER_RSS_MB` 调整），存活探针支持 `/health/live`。
-
-### 2. 活跃账号余额自动刷新
-
-- 设置环境变量 `WB_CREDIT_AUTO_SYNC=1` 并重启后启用（默认关闭）；账号产生新请求后自动延迟防抖刷新余额（常规账号至少间隔 60 秒，小浣熊默认 90 秒）。
-- CodeArts 与小浣熊不返回单次扣费明细，近期请求中标有 `≈` 的积分为余额差值按用量分摊的估算，多端共用账号时请以上游账单为准。
-
-### 3. 内核切换与回退（v2.6.1 / v2.4.1）
+### 内核切换与回退（v2.6.1 / v2.4.1）
 
 - **方案一：保留当前版本，切回 Python（首选）**：在「设置 → 网关内核」切换为 Python 并按提示重启（Go 切回 Python 会等待在途请求结束后平滑重启，共用全部账号、配置与 SQLite 账本）。若面板无法打开，可设置环境变量 `WB_GATEWAY_ENGINE=python` 并重启（Docker 写入 `environment` 后重建容器；日后想恢复面板自由切换需移除该变量）。
 - **方案二：停服备份后回退旧版**：先停服并完整备份数据目录（或先在「设置 → 系统与维护 → 数据备份与恢复」导出完整 ZIP），再按原有账本选择：
@@ -199,10 +202,21 @@ export PYTHONPATH=backend   # PowerShell: $env:PYTHONPATH = "backend"
 python -X utf8 tests/run_all.py
 ```
 
-- 386 个套件：291 个 Python + 95 个 JS（`node` 须在 `PATH` 上）。
+- 392 个套件：297 个 Python + 95 个 JS（`node` 须在 `PATH` 上）。
 - 完整版本更新历史请参阅 [**docs/CHANGELOG.md**](https://github.com/niyouqianma/workbuddy2api-hub/blob/main/docs/CHANGELOG.md)。
 
 ---
+
+### Unreleased
+
+- 使用 Go 托管面板时，可设置 `WB_GO_DISABLE_ON_11140=1`。WorkBuddy 返回 HTTP 403 且错误码为 11140 时，网关会立即停止本次请求，停用该账号的模型调用和自动任务。重启后仍然生效，确认限制解除后可在面板手动启用。默认关闭，沿用 12 小时冷却。其他 403 不会触发停用。
+- With the Go-managed panel, set `WB_GO_DISABLE_ON_11140=1` to stop the current request and disable both dispatch and scheduled tasks when WorkBuddy returns HTTP 403 with code 11140. The account stays disabled across restarts until you re-enable it in the panel. The default remains a 12-hour cooldown. Other 403 responses do not disable accounts.
+
+- 上游明确吊销会话时，账号页会提示重新登录，即使本地令牌尚未到期。国内版选择 CLI 或将其加入自动切换时会显示相关风险提示。详见 [#199](https://github.com/niyouqianma/workbuddy2api-hub/issues/199)。
+- The dashboard now asks you to sign in again when the upstream explicitly revokes a session, even before local expiry. A notice appears when selecting CLI for a CN account or including it in automatic switching.
+
+- 新导航的外观菜单新增「黑白布局」，调整登录页、总览、账号工具栏和移动端排版。默认关闭，选择仅保存在当前浏览器。再次点击即可恢复原布局，切换时页面会重新加载。
+- The appearance menu in the new navigation now offers a **Monochrome layout** for sign-in, the overview, account tools and mobile screens. It is off by default and saved in this browser only. Toggle it again to restore the original layout. Switching reloads the page.
 
 ## 六、致谢与免责声明
 

@@ -107,10 +107,24 @@ func protocolContent(v any, route string) (any, error) {
 			vision = true
 			parts = append(parts, img)
 			continue
-		case "text", "input_text", "output_text", "summary_text":
-			text, ok = m["text"].(string)
-			if !ok {
-				return nil, errProtocolContent
+		case "text", "input_text", "output_text", "summary_text", "reasoning_text":
+			if m["text"] != nil {
+				text, ok = m["text"].(string)
+				if !ok {
+					return nil, errProtocolContent
+				}
+			}
+		case "refusal":
+			if m["refusal"] != nil {
+				text, ok = m["refusal"].(string)
+				if !ok {
+					return nil, errProtocolContent
+				}
+			} else if m["text"] != nil {
+				text, ok = m["text"].(string)
+				if !ok {
+					return nil, errProtocolContent
+				}
 			}
 		case "input_file", "file":
 			if route == "messages" {
@@ -148,6 +162,16 @@ func protocolContent(v any, route string) (any, error) {
 			}
 			vision = true
 		default:
+			if route == "responses" {
+				if m == nil {
+					return nil, errProtocolContent
+				}
+				if s, ok := m["text"].(string); ok && s != "" {
+					text = s
+					break
+				}
+				continue
+			}
 			return nil, errProtocolContent
 		}
 		if text != "" {
@@ -191,8 +215,9 @@ func protocolCall(id, name string, arguments any) (protocolObject, error) {
 	return protocolObject{"id": id, "type": "function", "function": protocolObject{"name": name, "arguments": args}}, nil
 }
 
-// Historical arguments are an opaque string. Preserve an incomplete object
-// verbatim only for replay, never repair it into a new executable call.
+// Mark truncated historical JSON-object arguments so protocolHistory can drop
+// the call together with its paired tool result(s), never repair it into a new
+// executable call.
 func protocolHistoryCall(id, name string, args any) (protocolObject, error) {
 	call, err := protocolCall(id, name, args)
 	if err == nil {
@@ -219,6 +244,12 @@ func protocolChatMessage(item protocolObject, route string) (protocolObject, err
 	role := chatString(item["role"])
 	if role == "developer" {
 		role = "system"
+	} else if role == "function" && route == "responses" {
+		if item["tool_call_id"] != nil {
+			role = "tool"
+		} else {
+			role = "user"
+		}
 	}
 	switch role {
 	case "system", "assistant", "user", "tool":
@@ -310,7 +341,8 @@ func protocolChatMessages(raw any) ([]protocolObject, error) {
 			delete(item, "function_call")
 			item["tool_calls"] = []any{protocolObject{"type": "function", "id": pendingID, "function": fn}}
 		}
-		if !protocolKeys(item, "role content name tool_calls tool_call_id reasoning_content reasoning refusal") {
+		fields, ok := protocolAcceptHints(item, "role content name tool_calls tool_call_id reasoning_content reasoning refusal", protocolChatMessageHints)
+		if !ok || !protocolKeys(item, fields) {
 			return nil, errProtocolField
 		}
 		if item["refusal"] != nil && item["refusal"] != "" {
@@ -367,6 +399,27 @@ func protocolMerge(dst, src protocolObject) {
 	}
 }
 
+func protocolHasContent(content any) bool {
+	switch v := content.(type) {
+	case string:
+		return strings.TrimSpace(v) != ""
+	case []any:
+		for _, raw := range v {
+			part := chatMap(raw)
+			if part == nil {
+				continue
+			}
+			if part["type"] != "text" {
+				return true
+			}
+			if text, ok := part["text"].(string); ok && strings.TrimSpace(text) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Pair calls by ID, preserving the arrival order of results even when a
 // client interleaves parallel calls and replies or sends a result early.
 func protocolHistory(messages []protocolObject, model, effort string) ([]protocolObject, error) {
@@ -388,20 +441,28 @@ func protocolHistory(messages []protocolObject, model, effort string) ([]protoco
 		merged = append(merged, m)
 	}
 	owners := map[string]int{}
+	dropped := map[string]bool{}
 	results := map[int][]protocolObject{}
 	for i, m := range merged {
 		for _, v := range chatList(m["tool_calls"]) {
-			id := chatString(chatMap(v)["id"])
+			c := chatMap(v)
+			id := chatString(c["id"])
 			if _, ok := owners[id]; ok {
 				return nil, errProtocolTool
 			}
 			owners[id] = i
+			if c["_truncated"] == true {
+				dropped[id] = true
+			}
 		}
 	}
 	seen := map[string]bool{}
 	for _, m := range merged {
 		if m["role"] == "tool" {
 			id := chatString(m["tool_call_id"])
+			if dropped[id] {
+				continue
+			}
 			if owner, ok := owners[id]; ok && !seen[id] {
 				seen[id] = true
 				results[owner] = append(results[owner], m)
@@ -417,6 +478,29 @@ func protocolHistory(messages []protocolObject, model, effort string) ([]protoco
 		}
 		delete(m, "_boundary")
 		if m["role"] == "assistant" {
+			hadTruncated := false
+			if calls := chatList(m["tool_calls"]); len(calls) > 0 {
+				var kept []any
+				for _, v := range calls {
+					c := chatMap(v)
+					id := chatString(c["id"])
+					if c["_truncated"] == true || dropped[id] {
+						hadTruncated = true
+						continue
+					}
+					if seen[id] {
+						kept = append(kept, v)
+					}
+				}
+				if len(kept) == 0 {
+					delete(m, "tool_calls")
+					if hadTruncated && !protocolHasContent(m["content"]) {
+						continue
+					}
+				} else {
+					m["tool_calls"] = kept
+				}
+			}
 			rc, legacy := chatString(m["reasoning_content"]), chatString(m["reasoning"])
 			if strings.HasPrefix(lower, "deepseek") && (effort != "none" || trace) {
 				if m["reasoning_content"] == nil {
@@ -434,22 +518,6 @@ func protocolHistory(messages []protocolObject, model, effort string) ([]protoco
 			case "kimi", "glm", "minimax", "mimo", "step", "space":
 				if (family != "space" || strings.HasPrefix(lower, "space-bunny")) && strings.TrimSpace(rc) != "" && strings.TrimSpace(legacy) == "" {
 					m["reasoning"] = rc
-				}
-			}
-			if calls := chatList(m["tool_calls"]); len(calls) > 0 {
-				var kept []any
-				for _, v := range calls {
-					if seen[chatString(chatMap(v)["id"])] {
-						delete(chatMap(v), "_truncated")
-						kept = append(kept, v)
-					} else if chatMap(v)["_truncated"] == true {
-						return nil, errProtocolTool
-					}
-				}
-				if len(kept) == 0 {
-					delete(m, "tool_calls")
-				} else {
-					m["tool_calls"] = kept
 				}
 			}
 		}

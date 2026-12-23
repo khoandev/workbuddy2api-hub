@@ -251,7 +251,9 @@ func (w *diskWatcher) watch(ctx context.Context) {
 			return
 		case err := <-refreshing:
 			refreshing = nil
-			if err != nil {
+			if _, revoked := err.(refreshRevocation); revoked {
+				log.Print("local credential revoked; sign in again")
+			} else if err != nil {
 				log.Print("local credential renewal failed; retry deferred")
 			}
 		case <-tick.C:
@@ -438,6 +440,11 @@ func runDisk(ctx context.Context, args []string, output io.Writer) (result error
 		}
 		upgrading = false
 	}
+	if g.panel != nil {
+		done := make(chan struct{})
+		go func() { defer close(done); g.syncRestrictions(c) }()
+		defer func() { cancel(); <-done }()
+	}
 	stopped := make(chan struct{})
 	go func() { defer close(stopped); w.watch(c) }()
 	defer func() { cancel(); <-stopped }()
@@ -445,7 +452,7 @@ func runDisk(ctx context.Context, args []string, output io.Writer) (result error
 	appVersion := os.Getenv("WB_UPGRADE_VERSION")
 	reportVersion := os.Getenv("WB_UPGRADE_LAUNCH") == "1" && regexp.MustCompile(`^[0-9]+[.][0-9]+[.][0-9]+(-rc[.][1-9][0-9]*)?$`).MatchString(appVersion)
 	handler := http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		if r.Method == "GET" && (r.URL.Path == "/health" || r.URL.Path == "/v1/models" || r.URL.Path == "/models") {
+		if r.Method == "GET" && (r.URL.Path == "/health" || r.URL.Path == "/v1/models" || r.URL.Path == "/models" || r.URL.Path == "/codex/models") {
 			w.readyPolicy()
 		}
 		if r.Method == "GET" && r.URL.Path == "/health" {

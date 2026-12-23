@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 
@@ -34,12 +35,98 @@ func codeArtsBlocked(obj providerObject) bool {
 	return false
 }
 
+func isCloudWAFMessage(message string) bool {
+	low := strings.ToLower(message)
+	return strings.Contains(low, "inferhub.maas.003002002.502") &&
+		(strings.Contains(low, "cloudwaf") || strings.Contains(message, "访问被拦截"))
+}
+
+func isCodeArtsParamErrorMessage(message string) bool {
+	low := strings.ToLower(message)
+	for _, sig := range []string{
+		"inferhub.001001005", "request param is invalid",
+		"inferhub.001001014", "tool type is invalid",
+		"inferhub.001001017", "length over limit",
+		"inferhub.001001028", "top_p cannot be zero",
+	} {
+		if strings.Contains(low, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalCodeArtsModel(model string, accountModels []string) string {
+	mid := strings.TrimSpace(model)
+	if mid == "" {
+		return mid
+	}
+	low := strings.ToLower(mid)
+	for _, candidate := range accountModels {
+		c := strings.TrimSpace(candidate)
+		if c != "" && strings.ToLower(c) == low {
+			return c
+		}
+	}
+	for _, c := range diskCodeArtsSeeds {
+		if strings.ToLower(c) == low {
+			return c
+		}
+	}
+	for k := range knownContextWindows {
+		if k == low {
+			// knownContextWindows keys are lowercase; map common canonical IDs.
+			switch low {
+			case "glm-5.2":
+				return "GLM-5.2"
+			case "glm-5.1":
+				return "GLM-5.1"
+			case "glm-4.7":
+				return "GLM-4.7"
+			case "glm-5.3-flash":
+				return "glm-5.3-flash"
+			case "qwen3-vl-235b":
+				return "Qwen3-VL-235B"
+			}
+		}
+	}
+	return mid
+}
+
+const maxCodeArtsImageBytes = 9_961_472 // 9.5 MiB
+
+func clampCodeArtsMaxTokens(payload providerObject, meta map[string]any) {
+	if payload["max_tokens"] == nil {
+		return
+	}
+	limit := 0
+	if meta != nil {
+		if v := catalogInt(meta["maxOutputTokens"]); v > 0 {
+			limit = v
+		}
+	}
+	if limit <= 0 {
+		return
+	}
+	switch v := payload["max_tokens"].(type) {
+	case float64:
+		if v > float64(limit) {
+			payload["max_tokens"] = float64(limit)
+		}
+	case int:
+		if v > limit {
+			payload["max_tokens"] = limit
+		}
+	}
+}
+
 var errProviderReply = errors.New("invalid upstream provider response")
 
 type providerHTTPError struct {
 	status  int
 	code    string
 	message string
+	waf     bool
 }
 
 func (e *providerHTTPError) Error() string {
@@ -98,20 +185,54 @@ func (g *gateway) deepProvider(w http.ResponseWriter, r *http.Request, account d
 	if (!ok && body["stream"] != nil) || strings.TrimSpace(model) == "" {
 		return nil, 400, errProviderInput
 	}
-	var payload providerObject
-	if route == "embeddings" {
-		payload, err = providerEmbeddingBody(model, body)
-	} else {
-		payload, err = providerChatBody(realm, route, model, body)
-	}
-	if err != nil {
-		return nil, 400, err
-	}
 	var policy *deepPolicy
 	if g.deep != nil {
 		policy = g.deep.policy.Load()
 	}
+	if realm == "raccoon" && policy != nil && body["raccoon_thinking_level"] == nil {
+		if rule, force := strings.CutPrefix(strings.ToLower(strings.TrimSpace(policy.ModelEfforts[strings.ToLower(strings.TrimSpace(model))])), "!"); rule != "" {
+			if force || (body["reasoning_effort"] == nil && body["reasoningEffort"] == nil && body["thinking"] == nil && chatMap(body["reasoning"])["effort"] == nil) {
+				body = maps.Clone(body)
+				body["reasoning_effort"] = rule
+			}
+		}
+	}
+	var payload providerObject
+	responsePlan := providerObject{"response_meta": body, "include_usage": chatMap(body["stream_options"])["include_usage"]}
+	if realm == "codearts" && route != "embeddings" {
+		model = canonicalCodeArtsModel(model, account.Models)
+		if body["model"] != nil {
+			body = maps.Clone(body)
+			body["model"] = model
+		}
+	}
+	if route == "embeddings" {
+		payload, err = providerEmbeddingBody(model, body)
+	} else {
+		accountsDir := ""
+		if policy != nil {
+			accountsDir = policy.AccountsDir
+		}
+		payload, err = providerChatBodyPlanForDir(realm, route, model, accountsDir, body, responsePlan)
+		if err == nil && realm == "codearts" {
+			accountsDir := ""
+			if policy != nil {
+				accountsDir = policy.AccountsDir
+			}
+			if meta, _ := readProviderCatalogMetadata(accountsDir, "codearts"); meta != nil {
+				clampCodeArtsMaxTokens(payload, meta[strings.ToLower(strings.TrimSpace(model))])
+			}
+		}
+	}
+	if err != nil {
+		return nil, 400, err
+	}
 	if route != "embeddings" {
+		if realm == "codearts" {
+			if imgBytes, _ := imagePayload(payload); imgBytes > maxCodeArtsImageBytes {
+				return nil, 400, errors.New("image_payload_too_large: encoded image payload exceeds 9.5 MiB upstream limit")
+			}
+		}
 		if goOption("AUTO_TRIM", policy != nil && policy.AutoTrim) {
 			if trimmed, dropped := trimProviderPayload(payload); trimmed {
 				logTrim(route, model, dropped)
@@ -217,6 +338,11 @@ func (g *gateway) deepProvider(w http.ResponseWriter, r *http.Request, account d
 			}
 		}
 		errCode, errMsg := parseProviderError(rawErrBody)
+		rawErrText := string(rawErrBody)
+		if realm == "codearts" && (isCloudWAFMessage(rawErrText) || isCloudWAFMessage(errMsg)) {
+			// Explicit CloudWAF block: never penalize the account or rotate.
+			return nil, 400, &providerHTTPError{status: 400, waf: true, code: errCode, message: errMsg}
+		}
 		logSnippet := errMsg
 		if logSnippet == "" {
 			logSnippet = strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ").Replace(string(rawErrBody)))
@@ -227,8 +353,16 @@ func (g *gateway) deepProvider(w http.ResponseWriter, r *http.Request, account d
 		if logSnippet != "" {
 			log.Printf("Go provider %s HTTP %d (uid=%s model=%s): %s", realm, status, account.UID, model, logSnippet)
 		}
-		if realm == "raccoon" && (errCode == "200109" || strings.Contains(string(rawErrBody), "200109")) && g.deep != nil && g.deep.pool != nil {
-			g.deep.pool.CooldownAccount(account.UID, 2*time.Hour)
+		if realm == "raccoon" && (errCode == "200109" || errCode == "200108" || strings.Contains(string(rawErrBody), "200109")) && g.deep != nil && g.deep.pool != nil {
+			// Account-level risk control, not a normal rate limit: retries are
+			// counted as new abnormal calls and extend the ban. Park the whole
+			// account and never probe during the window. 200109's wording is
+			// "几小时" (>=4h), 200108 is measured at 12h.
+			delay := 4 * time.Hour
+			if errCode == "200108" {
+				delay = 12 * time.Hour
+			}
+			g.deep.pool.CooldownAccount(account.UID, delay)
 		}
 		if status < 400 || status > 599 {
 			status = 502
@@ -278,9 +412,8 @@ func (g *gateway) deepProvider(w http.ResponseWriter, r *http.Request, account d
 	if route == "embeddings" {
 		final, usage, status, err = providerEmbeddings(src, model, len(payload["input"].([]string)))
 	} else {
-		plan := nativePlan{RouteKind: route, Model: model, EchoModel: model, Stream: stream, Plan: providerObject{
-			"response_meta": body, "include_usage": chatMap(body["stream_options"])["include_usage"],
-		}}
+		redact, _ := r.Context().Value(redactCtxKey{}).(*redactSession)
+		plan := nativePlan{RouteKind: route, Model: model, EchoModel: model, Stream: stream, Plan: responsePlan, Redact: redact}
 		input := newProviderStream(src, realm, res.Header.Get("Content-Type"))
 		result, translateErr := translateNative(plan, input, send)
 		final, usage, err = result.Final, input.usage, translateErr
@@ -333,6 +466,8 @@ func providerHeaders(h http.Header, realm, uid string, payload, body providerObj
 		}
 	case "raccoon":
 		h.Set("Cache-Control", "no-cache")
+		h.Set("Accept", "application/json")
+		raccoonRequestHeaders(h, uid, payload, body)
 		if title := strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ").Replace(chatString(body["title"]))); title != "" {
 			h.Set("X-Raccoon-Title", strings.ReplaceAll(url.QueryEscape(title), "+", "%20"))
 		}
