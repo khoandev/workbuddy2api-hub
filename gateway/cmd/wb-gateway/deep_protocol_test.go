@@ -159,12 +159,22 @@ func TestDeepProtocolChatClientHints(t *testing.T) {
 		`{"messages":[{"role":"user","content":"read a.txt","agent":"cli"},` +
 			`{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"Read","arguments":"{}"}}],"messageId":"m1","traceId":"t1","model":"m","requestModelId":"m","requestModelName":"M","stepSeq":1},` +
 			`{"role":"tool","tool_call_id":"c1","content":"ok","agent":"cli","messageId":"m1","stepSeq":1}]}`,
+		`{"messages":[{"role":"user","content":"hi","rootRequestId":"rr1","acpCanonicalPromptContent":"hi","rawUsage":{"input":10,"output":2},"agentMessageCount":3,"lastStepInputTokens":10,"lastStepOutputTokens":2,"lastStepCachedInputTokens":4,"startsNewUserRequest":true}]}`,
+		`{"messages":[{"role":"user","content":"hi","acpCanonicalPromptContent":[{"type":"text","text":"hi"}],"startsNewUserRequest":false}]}`,
+		`{"messages":[{"role":"user","content":"hi","acpCanonicalPromptContent":{"type":"text","text":"hi"}}]}`,
 	} {
 		plan, err := deepProtocol("chat", protocolTestBody(t, raw), model, "")
 		if err != nil {
 			t.Fatalf("%s: %v", raw, err)
 		}
-		for _, k := range []string{"verbosity", "reasoning_summary", "extra_vars", "harnessMetadata", "agent", "conversationRequestId", "messageId", "traceId", "requestModelId", "requestModelName", "stepSeq", "extra_fields"} {
+		for _, k := range []string{
+			"verbosity", "reasoning_summary", "extra_vars", "harnessMetadata",
+			"agent", "conversationRequestId", "messageId", "traceId",
+			"requestModelId", "requestModelName", "stepSeq", "extra_fields",
+			"rootRequestId", "acpCanonicalPromptContent", "rawUsage",
+			"agentMessageCount", "lastStepInputTokens", "lastStepOutputTokens",
+			"lastStepCachedInputTokens", "startsNewUserRequest",
+		} {
 			if bytes.Contains(plan.Upstream.Body, []byte(`"`+k+`"`)) {
 				t.Fatalf("%s forwarded: %s", k, plan.Upstream.Body)
 			}
@@ -178,6 +188,10 @@ func TestDeepProtocolChatClientHints(t *testing.T) {
 		`{"messages":[{"role":"user","content":"hi","agent":1}]}`,
 		`{"messages":[{"role":"user","content":"hi","extra_fields":"x"}]}`,
 		`{"messages":[{"role":"user","content":"hi","stepSeq":"1"}]}`,
+		`{"messages":[{"role":"user","content":"hi","startsNewUserRequest":"true"}]}`,
+		`{"messages":[{"role":"user","content":"hi","lastStepInputTokens":"1"}]}`,
+		`{"messages":[{"role":"user","content":"hi","rawUsage":"x"}]}`,
+		`{"messages":[{"role":"user","content":"hi","acpCanonicalPromptContent":123}]}`,
 		`{"messages":[{"role":"user","content":"hi","unknown":"x"}]}`,
 	} {
 		if _, err := deepProtocol("chat", protocolTestBody(t, raw), model, ""); err != errProtocolField {
@@ -559,6 +573,39 @@ func TestDeepRowDerivedRates(t *testing.T) {
 	}
 	if _, ok := nonStream["tokens_per_sec"]; ok {
 		t.Fatalf("non-stream should not record tokens_per_sec: %v", nonStream["tokens_per_sec"])
+	}
+}
+
+func TestCatalogSelectionFilter(t *testing.T) {
+	p := &deepPolicy{
+		Default:     "cn",
+		AgentModels: []string{"a"},
+		Aliases:     map[string]string{"alias-a": "a", "alias-b": "b"},
+		Config: dispatch.Config{
+			Keys:     []dispatch.Key{{ID: "k", Enabled: true, Secret: "sk", Realm: "cn"}},
+			Accounts: []dispatch.Account{{UID: "cn", Enabled: true, Realm: "cn", Models: []string{"a", "b", "c"}}},
+		},
+	}
+	p.ValidUntil = time.Now().Add(time.Minute).Unix()
+	d := &deepEngine{}
+	d.policy.Store(p)
+	r := httptest.NewRequest("GET", "/v1/models", nil)
+	r.Header.Set("Authorization", "Bearer sk")
+	w := httptest.NewRecorder()
+	d.catalog(w, r)
+	var got struct{ Data []map[string]any }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+		t.Fatalf("catalog status=%d body=%s", w.Code, w.Body.String())
+	}
+	ids := make([]string, 0, len(got.Data))
+	for _, item := range got.Data {
+		ids = append(ids, chatString(item["id"]))
+	}
+	if !slices.Equal(ids, []string{"a", "alias-a"}) {
+		t.Fatalf("selected catalog=%v, want [a alias-a]", ids)
+	}
+	if got := filterCatalogSelection([]string{"a", "b", "alias-a"}, nil, p.Aliases); len(got) != 3 {
+		t.Fatalf("unrestricted catalog=%v", got)
 	}
 }
 
